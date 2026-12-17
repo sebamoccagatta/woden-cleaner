@@ -1,8 +1,10 @@
 [package]
 name = "woden-cleaner"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "Free, local and open source cleanup and maintenance tool for Windows 11"
+authors = ["SebaMoccagatta"]
+license = "MIT"
+repository = "https://github.com/sebamoccagatta/woden-cleaner"
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
