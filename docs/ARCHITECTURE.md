@@ -1,0 +1,210 @@
+# Arquitectura
+
+Este documento describe la **estructura objetivo** de Woden Cleaner. No todos los módulos existen todavía: cada uno se crea cuando una funcionalidad concreta lo necesita (ver [Regla de creación de módulos](#regla-de-creación-de-módulos)). Las políticas de seguridad que esta arquitectura implementa están en [SECURITY.md](SECURITY.md).
+
+## Visión general
+
+```text
+┌─────────────────────────────── Proceso WebView (no confiable) ───────────────────────────────┐
+│  React + TypeScript                                                                          │
+│  App shell · Dashboard · Scanner · Cleanup · Applications · Storage · Developer · Settings    │
+│  shared/ipc  ──►  comandos tipados, solo IDs opacos y parámetros acotados                    │
+└───────────────────────────────────────────────┬──────────────────────────────────────────────┘
+                                                │  Tauri IPC (capabilities de mínimo privilegio)
+┌───────────────────────────────────────────────▼──────────────────────────────────────────────┐
+│  Proceso Rust (confiable)                                                                    │
+│  commands ─► scanner ─► (candidatos)                                                         │
+│          ─► planner  ─► safety ─► (plan autorizado)                                          │
+│          ─► executor ─► safety (revalidación) ─► platform::windows ─► sistema de archivos    │
+│          ─► system (información de solo lectura)                                             │
+│          ─► persistence (historial, backups de registro, configuración)                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+Ideas centrales:
+
+1. **El frontend presenta, el backend decide.** La UI nunca construye rutas ni operaciones del sistema; solo referencia entidades que el backend creó.
+2. **Separación lectura / escritura.** `scanner` y `system` son de solo lectura. Solo `executor` puede modificar el sistema, y solo a partir de un plan autorizado.
+3. **Defensa en profundidad.** `safety` valida al generar el plan **y** otra vez inmediatamente antes de cada operación.
+4. **Adaptadores por plataforma y herramienta.** Todo acceso a APIs de Windows, Docker o WSL vive detrás de adaptadores específicos, nunca dispersos en la lógica de dominio.
+
+## Límites de confianza
+
+| Límite                       | Origen no confiable                      | Control                                                                            |
+| ---------------------------- | ---------------------------------------- | ---------------------------------------------------------------------------------- |
+| WebView → Rust (IPC)         | Cualquier dato enviado por el frontend   | Comandos explícitos, tipos estrictos, solo IDs opacos, capabilities mínimas        |
+| Sistema de archivos → Rust   | Rutas, atributos y contenido observados  | Sin seguir reparse points, verificación de identidad de archivo, raíces protegidas |
+| Tiempo (escaneo → ejecución) | Estado que pudo cambiar desde el escaneo | Revalidación completa justo antes de ejecutar (TOCTOU)                             |
+| Herramientas externas        | Salida de Docker, WSL, desinstaladores   | Adaptadores dedicados, parsing estricto, nunca comandos arbitrarios                |
+
+## Frontend
+
+Estructura objetivo, organizada por funcionalidad (_screaming architecture_):
+
+```text
+src/
+├── app/                 # App shell: layout, navegación, routing, providers
+├── features/
+│   ├── dashboard/       # Resumen del sistema y accesos rápidos
+│   ├── scanner/         # Lanzar escaneos y ver progreso
+│   ├── cleanup/         # Selección, vista previa del plan, confirmación, resultados
+│   ├── applications/    # Aplicaciones instaladas e instalaciones rotas
+│   ├── storage/         # Análisis de uso de disco
+│   ├── developer/       # Cachés y artefactos de herramientas de desarrollo
+│   └── settings/        # Preferencias locales
+├── shared/
+│   ├── components/      # Componentes de UI reutilizables y sin lógica de dominio
+│   ├── ipc/             # Cliente IPC tipado: única puerta hacia `invoke`
+│   └── types/           # Tipos compartidos espejo de los modelos Rust
+└── tests/               # Setup y utilidades de testing
+```
+
+Reglas:
+
+- **Solo `shared/ipc` llama a `invoke`.** Las features consumen funciones tipadas (`scanTemp()`, `createCleanupPlan(candidateIds)`), nunca strings de comandos sueltos.
+- Cada feature contiene sus componentes, hooks y tests. Lo que se reutiliza en dos o más features sube a `shared/`.
+- Patrón contenedor/presentacional: los componentes de presentación no conocen el IPC.
+- Los tipos de `shared/types` deben reflejar exactamente los modelos serializados por Rust. Cuando el contrato crezca, evaluar generación automática (por ejemplo `ts-rs` o `specta`) en vez de mantenerlos a mano.
+- Tailwind CSS 4 para estilos; sin librerías de componentes pesadas salvo necesidad justificada.
+
+## Backend Rust
+
+Estructura objetivo dentro de `src-tauri/src/`:
+
+```text
+src-tauri/src/
+├── main.rs              # Punto de entrada (sin lógica)
+├── lib.rs               # Construcción de la app Tauri y registro de comandos
+├── commands/            # Capa IPC delgada: deserializa, delega, serializa errores
+├── models/              # Tipos de dominio: Candidate, CleanupPlan, ExecutionReport, IDs
+├── scanner/             # Escaneo de solo lectura por categoría → candidatos
+├── planner/             # Selección de candidatos → plan de limpieza inmutable
+├── safety/              # Validador: raíces protegidas, reparse points, identidad, rutas manipuladas
+├── executor/            # Ejecuta exclusivamente un plan autorizado y revalidado
+├── system/              # Información del sistema de solo lectura (discos, SO, memoria)
+├── platform/
+│   └── windows/         # Adaptadores Win32: handles, file IDs, atributos, registro
+├── adapters/            # Integraciones con herramientas: docker, wsl, gestores de paquetes
+└── persistence/         # Historial de ejecuciones, backups de registro, configuración
+```
+
+Responsabilidades:
+
+| Módulo        | Responsabilidad                                                                        | Puede modificar el sistema   |
+| ------------- | -------------------------------------------------------------------------------------- | ---------------------------- |
+| `commands`    | Punto de entrada IPC. Sin lógica de negocio. Convierte errores a un tipo serializable. | No                           |
+| `models`      | Tipos de dominio y IDs opacos. Sin I/O.                                                | No                           |
+| `scanner`     | Enumera candidatos y estima tamaños. Nunca sigue reparse points.                       | No                           |
+| `planner`     | Convierte IDs seleccionados en un plan inmutable, validado por `safety`.               | No                           |
+| `safety`      | Funciones puras + consultas de solo lectura que aprueban o rechazan una operación.     | No                           |
+| `executor`    | Revalida y ejecuta cada operación del plan. Registra resultados reales.                | **Sí** (único)               |
+| `system`      | Datos de diagnóstico de solo lectura.                                                  | No                           |
+| `platform`    | Encapsula `unsafe` y llamadas Win32 con APIs seguras y testeables.                     | Solo invocado por `executor` |
+| `adapters`    | Docker/WSL/otros mediante sus interfaces oficiales, con allowlist de operaciones.      | Solo invocado por `executor` |
+| `persistence` | Escritura en el directorio de datos de la app (historial, backups, settings).          | Solo en su propio directorio |
+
+Reglas:
+
+- Lógica de dominio independiente de Tauri: `scanner`, `planner`, `safety` y `executor` se testean sin levantar la app.
+- Acceso al sistema detrás de traits (por ejemplo un `FileSystem` abstracto) para poder testear con fixtures temporales y nunca con datos reales.
+- Todo `unsafe` queda confinado a `platform/` con comentarios `// SAFETY:` que justifiquen cada bloque.
+- Errores tipados por módulo (`thiserror` cuando haga falta); nada de `unwrap()`/`expect()` en caminos alcanzables desde IPC.
+- Operaciones largas en tareas asíncronas con progreso y cancelación cooperativa; la cancelación nunca deja una operación a medio aplicar sin registrarla.
+
+## Contrato IPC
+
+- Los comandos aceptan **IDs opacos generados por el backend** (`CandidateId`, `PlanId`) y parámetros acotados (enums, flags), nunca rutas para operaciones destructivas.
+- El backend mantiene en memoria el estado de la sesión: resultados de escaneo y planes. Un ID desconocido, expirado o de otra sesión se rechaza.
+- Los IDs no son predecibles ni derivados de la ruta (por ejemplo UUID v4 o contador más nonce de sesión).
+- Las respuestas pueden incluir rutas **para mostrar**, pero el frontend no puede devolverlas como entrada de una operación.
+- Los errores se serializan como un tipo estable con código y mensaje, sin filtrar información sensible.
+
+Ejemplo de flujo IPC (orientativo):
+
+```text
+scan_category(category)              -> ScanResult { scan_id, candidates: [Candidate] }
+create_cleanup_plan(candidate_ids)   -> CleanupPlan { plan_id, items, estimated_bytes, warnings }
+execute_cleanup_plan(plan_id)        -> ExecutionReport { freed_bytes, deleted, skipped, failed }
+```
+
+## Flujo de limpieza
+
+```text
+1. Escaneo (solo lectura)       scanner      → candidatos con tamaño estimado e identidad registrada
+2. Clasificación                scanner      → categoría, nivel de riesgo, motivo
+3. Selección explícita          UI           → el usuario marca candidatos (sin preselección de riesgo)
+4. Generación del plan          planner      → plan inmutable con PlanId, validado por safety
+5. Vista previa                 UI           → ítems, espacio estimado, advertencias
+6. Confirmación                 UI → backend → confirmación explícita ligada al PlanId
+7. Revalidación                 safety       → por ítem, justo antes de operar
+8. Ejecución acotada al plan    executor     → solo los ítems del plan, nada fuera de él
+9. Registro de resultados       executor     → eliminados, omitidos, fallidos, bytes reales
+```
+
+Detalles:
+
+- **Clasificación.** Cada candidato lleva categoría (temporales, cachés, artefactos de desarrollo, restos de instalaciones…), un nivel de riesgo y una explicación legible de por qué es candidato.
+- **Plan inmutable.** Un plan no se edita; cambiar la selección genera un plan nuevo. Los planes expiran y se invalidan si el escaneo de origen se descarta.
+- **Revalidación.** Antes de cada operación se verifica nuevamente: ruta dentro de una raíz permitida, ausencia de reparse points, identidad de archivo igual a la registrada en el escaneo, que no esté bloqueado y que siga cumpliendo las reglas de su categoría. Si algo cambió, el ítem se **omite** con motivo, no se reintenta forzando.
+- **Espacio estimado vs. recuperado.** `estimated_bytes` proviene del escaneo; `freed_bytes` suma solo lo efectivamente eliminado. La UI siempre muestra ambos y nunca presenta la estimación como resultado.
+- **Resultados.** `ExecutionReport` lista cada ítem con estado (`deleted`, `skipped`, `failed`) y motivo, y se persiste en el historial.
+
+## Modelos de dominio (borrador)
+
+```rust
+struct Candidate {
+    id: CandidateId,
+    category: CleanupCategory,
+    risk: RiskLevel,
+    display_path: String,        // solo para mostrar
+    estimated_bytes: u64,
+    reason: String,
+    // interno, nunca serializado al frontend:
+    // path canónico, FileIdentity { volume_serial, file_id }, timestamps
+}
+
+struct CleanupPlan {
+    id: PlanId,
+    items: Vec<PlannedOperation>,
+    estimated_bytes: u64,
+    warnings: Vec<PlanWarning>,
+    created_at: Timestamp,
+    expires_at: Timestamp,
+}
+
+struct ExecutionReport {
+    plan_id: PlanId,
+    freed_bytes: u64,
+    results: Vec<ItemResult>,    // Deleted | Skipped { reason } | Failed { error }
+    started_at: Timestamp,
+    finished_at: Timestamp,
+}
+```
+
+## Persistencia
+
+- Ubicación: directorio de datos de la aplicación del usuario provisto por Tauri (`app_data_dir`), nunca junto al ejecutable.
+- Contenido: historial de ejecuciones (`ExecutionReport`), backups de registro previos a cualquier modificación, preferencias.
+- Formato: archivos JSON versionados al inicio; migrar a SQLite solo si el volumen del historial lo justifica.
+- Sin datos personales innecesarios: el historial guarda categorías, conteos, tamaños y rutas solo cuando el usuario puede necesitarlas para auditar, con política de retención configurable.
+
+## Estrategia de testing
+
+| Nivel                 | Herramienta | Alcance                                                                                                   |
+| --------------------- | ----------- | --------------------------------------------------------------------------------------------------------- |
+| Unitario Rust         | Cargo Test  | `safety`, `planner`, normalización de rutas, reglas de categorías                                         |
+| Integración Rust      | Cargo Test  | Escaneo y ejecución sobre **directorios temporales** creados por el test, incluyendo symlinks y junctions |
+| Unitario frontend     | Vitest      | Servicios IPC con `invoke` mockeado, hooks y componentes                                                  |
+| Seguridad (regresión) | Cargo Test  | Rutas manipuladas, reparse points, sustitución de archivos entre escaneo y ejecución                      |
+
+Nunca se ejecutan pruebas destructivas sobre rutas reales del usuario. Los tests de integración crean su propio árbol en un directorio temporal y verifican que nada fuera de él fue tocado.
+
+## Regla de creación de módulos
+
+- No crear directorios, módulos, traits ni abstracciones vacías "por las dudas".
+- Un módulo nace cuando una rama de funcionalidad lo necesita, con código real y tests.
+- Este documento es la referencia del destino: si una implementación necesita desviarse, se actualiza este archivo en la misma rama.
+
+## Estado actual
+
+La base actual es la plantilla de Tauri 2 con herramientas de calidad configuradas: un comando de ejemplo (`greet`) y el plugin `opener`. La primera funcionalidad real (`feat/app-shell`) reemplazará la plantilla y empezará a materializar esta estructura.
