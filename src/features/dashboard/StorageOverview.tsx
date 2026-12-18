@@ -1,56 +1,42 @@
 import { HardDrive } from "lucide-react";
-import { Card, EmptyState, ProgressBar } from "../../shared/components";
-import { formatBytes } from "../../shared/format/bytes";
+import { Card, EmptyState } from "../../shared/components";
 import { messages } from "../../shared/i18n";
-import type { DriveInfo } from "./types";
+import type { StorageInfo } from "../../shared/ipc/system";
+import { DriveList } from "../system-overview";
+import type { OverviewStatus } from "../system-overview/useSystemOverviewSource";
 
-function DriveRow({ drive }: { drive: DriveInfo }) {
-  const t = messages.dashboard.storage;
-  const name = `${drive.label} (${drive.mountPoint})`;
-  const used = formatBytes(drive.usedBytes);
-  const total = formatBytes(drive.totalBytes);
-  const free = formatBytes(Math.max(drive.totalBytes - drive.usedBytes, 0));
-  const hasUsage = used !== null && total !== null && drive.totalBytes > 0;
-
-  return (
-    <li className="py-4 first:pt-0 last:pb-0">
-      <ProgressBar
-        label={name}
-        value={hasUsage ? drive.usedBytes : null}
-        max={drive.totalBytes}
-        valueText={hasUsage ? t.usage(used, total) : undefined}
-        unavailableText={messages.common.noValueLabel}
-      />
-      {hasUsage && free !== null ? (
-        <p className="mt-1.5 text-sm text-mist">{t.free(free)}</p>
-      ) : null}
-    </li>
-  );
-}
-
-/**
- * One row per drive. Takes the list as data so the system-information service
- * can feed it later without touching this layout; today the list is empty.
- */
-export function StorageOverview({ drives }: { drives: readonly DriveInfo[] }) {
+/** Local volumes read from the machine, with loading, unavailable and empty states. */
+export function StorageOverview({
+  status,
+  storage,
+}: {
+  status: OverviewStatus;
+  storage: StorageInfo | null;
+}) {
   const t = messages.dashboard.storage;
 
   return (
     <Card title={t.title}>
-      {drives.length === 0 ? (
+      {status === "loading" ? (
+        <p role="status" className="text-sm text-mist">
+          {messages.overview.loadingDrives}
+        </p>
+      ) : storage === null ? (
+        <p className="text-sm text-mist">
+          <span role="img" aria-label={messages.common.noValueLabel} className="font-mono">
+            {messages.common.noValue}
+          </span>
+        </p>
+      ) : storage.drives.length === 0 ? (
         <EmptyState
-          kind="notImplemented"
+          kind="noResults"
           icon={HardDrive}
           title={t.emptyTitle}
           description={t.emptyDescription}
           className="my-auto"
         />
       ) : (
-        <ul className="divide-y divide-ridge/60">
-          {drives.map((drive) => (
-            <DriveRow key={drive.id} drive={drive} />
-          ))}
-        </ul>
+        <DriveList drives={storage.drives} />
       )}
     </Card>
   );

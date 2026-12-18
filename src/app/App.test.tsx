@@ -1,8 +1,19 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { fetchSystemOverview } from "../features/system-overview/service";
 import { messages } from "../shared/i18n";
+import { makeOverview } from "../tests/overviewFixtures";
 import { SECTIONS } from "./sections";
+
+// The app reads the machine on mount; tests answer with fixed data, never the real hardware.
+vi.mock("../features/system-overview/service", () => ({ fetchSystemOverview: vi.fn() }));
+const fetchMock = vi.mocked(fetchSystemOverview);
+
+beforeEach(() => {
+  fetchMock.mockReset();
+  fetchMock.mockResolvedValue(makeOverview());
+});
 
 function getNav() {
   return screen.getByRole("navigation", { name: messages.app.navigationLabel });
@@ -89,5 +100,18 @@ describe("App shell navigation", () => {
     render(<App />);
     expect(screen.getByText(messages.app.name)).toBeInTheDocument();
     expect(screen.getByText(messages.app.version(__APP_VERSION__))).toBeInTheDocument();
+  });
+
+  it("reads the machine once and shares it across sections instead of re-reading on navigation", async () => {
+    render(<App />);
+    const nav = getNav();
+    expect(await screen.findByText("TEST-PC")).toBeInTheDocument();
+
+    fireEvent.click(within(nav).getByRole("button", { name: messages.sections.storage.label }));
+    expect(await screen.findByRole("progressbar", { name: "Datos (D:)" })).toBeInTheDocument();
+    fireEvent.click(within(nav).getByRole("button", { name: messages.sections.home.label }));
+    expect(await screen.findByText("TEST-PC")).toBeInTheDocument();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
