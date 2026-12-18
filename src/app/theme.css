@@ -1,0 +1,118 @@
+@import "tailwindcss";
+
+/*
+ * Woden design tokens.
+ *
+ * Names come from the product's world (a night fjord, Odin's runes) and map
+ * one-to-one to the brief palette:
+ *   fjord  = background   slate = surface   ridge = border   ice    = primary
+ *   snow   = text         mist  = muted     aurora = success amber  = warning
+ *   ember  = danger
+ *
+ * The default Tailwind palette is removed on purpose: every color in the UI
+ * must trace back to one of these tokens.
+ */
+@theme {
+  --color-*: initial;
+
+  /* Surfaces: same hue, only lightness shifts. */
+  --color-fjord-deep: #06090e; /* inset: tracks, wells */
+  --color-fjord: #090d14; /* canvas and sidebar */
+  --color-slate: #111827; /* cards */
+  --color-slate-raised: #172133; /* hover over cards, active nav */
+
+  /* Borders */
+  --color-ridge: #253244;
+
+  /* Text hierarchy */
+  --color-snow: #e2e8f0; /* primary */
+  --color-frost: #cbd5e1; /* secondary */
+  --color-mist: #94a3b8; /* muted, metadata */
+  --color-stone: #64748b; /* disabled, decorative only */
+
+  /* Accent and semantics */
+  --color-ice: #22d3ee;
+  --color-aurora: #34d399;
+  --color-amber: #fbbf24;
+  --color-ember: #f87171;
+
+  /* Native Windows 11 type: zero downloads, crisp at every display scale. */
+  --font-sans: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-display:
+    "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+
+  /* Sharp, technical radii. */
+  --radius-sm: 3px;
+  --radius-md: 5px;
+  --radius-lg: 7px;
+
+  --ease-quiet: cubic-bezier(0.2, 0, 0, 1);
+  --animate-enter: enter 180ms var(--ease-quiet);
+
+  @keyframes enter {
+    from {
+      opacity: 0;
+      transform: translateY(3px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+}
+
+/* Measuring-ruler scale (ten divisions): the one decorative element, tied to what the product does. */
+@utility ruler {
+  background-image: repeating-linear-gradient(
+    90deg,
+    transparent 0,
+    transparent calc(10% - 1px),
+    color-mix(in srgb, var(--color-fjord) 70%, transparent) calc(10% - 1px),
+    color-mix(in srgb, var(--color-fjord) 70%, transparent) 10%
+  );
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  html {
+    color-scheme: dark;
+    background-color: var(--color-fjord);
+    color: var(--color-snow);
+    font-family: var(--font-sans);
+    scrollbar-color: var(--color-ridge) transparent;
+    scrollbar-width: thin;
+  }
+
+  body {
+    margin: 0;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-ice);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background-color: color-mix(in srgb, var(--color-ice) 28%, transparent);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
