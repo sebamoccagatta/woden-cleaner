@@ -212,4 +212,13 @@ Nunca se ejecutan pruebas destructivas sobre rutas reales del usuario. Los tests
 
 ## Estado actual
 
-`feat/app-shell` reemplazó la plantilla: shell de navegación, dashboard sin datos reales, capa IPC tipada vacía y Tauri endurecido (CSP estricta, capabilities sin permisos). Todavía no existe ningún comando Rust ni lógica de escaneo o limpieza; los módulos de backend de este documento se crean con `feat/system-overview` y `feat/scan-engine`.
+`feat/app-shell` reemplazó la plantilla (shell de navegación, capa IPC tipada, Tauri endurecido con CSP estricta y capabilities sin permisos). `feat/system-overview` agrega la primera funcionalidad real, de solo lectura:
+
+- **Comando IPC:** `get_system_overview` (sin argumentos) devuelve `SystemOverview`: SO, procesador, memoria, nombre del equipo y volúmenes locales. Los modelos están en `src-tauri/src/system/models.rs` y se reflejan a mano en `src/shared/ipc/system.ts`.
+- **Backend:** `system/` contiene los modelos, la aritmética de espacio (`usage.rs`) y `collect.rs`, que transforma lecturas crudas a modelos a través del trait `SystemProbe`; los tests lo usan con un probe falso y nunca leen el hardware real. `platform/windows/` implementa el probe con `windows-sys` (APIs Win32 de solo lectura: sin procesos externos, sin PowerShell/WMIC, sin enumerar archivos). Solo ahí hay `unsafe`, con `// SAFETY:`. `commands/` es la capa IPC delgada; la lectura corre en un hilo bloqueante para no frenar el runtime.
+- **Datos parciales:** cada sección se lee por separado. Lo que no se puede leer llega como `null` y se lista en `unavailable`; nunca se reemplaza por cero. Una capacidad incoherente (total 0, disponible > total, o mayor que 2^53 − 1, que JavaScript no representa) se descarta.
+- **Volúmenes, no discos:** cada unidad es un volumen de Windows. Se excluyen red, ópticas, discos RAM, alias `SUBST` y extraíbles sin medio; un volumen alcanzable desde dos letras se lista una vez (por GUID). `diskNumber` se informa solo si el volumen está en exactamente un disco físico. El tipo (SSD/HDD) sale de la consulta de penalización de búsqueda y queda `unknown` para extraíbles y volúmenes que abarcan varios discos.
+- **Frontend:** `features/system-overview` mantiene una única lectura compartida por Inicio y Almacenamiento (`SystemOverviewProvider`), con carga inicial, error recuperable, datos parciales, actualización manual y una sola solicitud en vuelo. No hay polling. Umbrales visuales de ocupación: ≥ 85 % advertencia, ≥ 95 % crítico (ocupación, no salud del disco). Los tamaños se muestran en base 1024 con las etiquetas de Explorer (KB, MB, GB).
+- **Registro:** solo se leen, en modo lectura, `DisplayVersion` (versión de la edición, p. ej. 24H2) y `ProcessorNameString`, con claves constantes. No se escribe nada.
+
+Todavía no existe lógica de escaneo ni de limpieza; los módulos `scanner`, `planner`, `safety` y `executor` se crean con `feat/scan-engine` y siguientes.

@@ -1,8 +1,10 @@
+import type { SystemOverview } from "./system";
+
 /**
  * Typed registry of the Rust commands exposed to the frontend.
  *
- * It is intentionally empty: entries are added together with the real Rust
- * command that implements them, never as placeholders.
+ * Entries are added together with the real Rust command that implements them,
+ * never as placeholders.
  *
  * Contract rules (docs/SECURITY.md, docs/ARCHITECTURE.md#contrato-ipc):
  * - Arguments carry backend-generated opaque IDs (CandidateId, PlanId) and
@@ -14,8 +16,10 @@
  *   scan_category: { args: { category: CleanupCategory }; result: ScanResult };
  *   get_system_overview: { result: SystemOverview };   // no args
  */
-// eslint-disable-next-line @typescript-eslint/no-empty-object-type -- filled by future features
-export interface CommandMap {}
+export interface CommandMap {
+  /** Read-only snapshot of OS, CPU, memory, device name and local volumes. */
+  get_system_overview: { result: SystemOverview };
+}
 
 export type CommandName = keyof CommandMap & string;
 

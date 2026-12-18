@@ -16,6 +16,31 @@ export const es = {
     noValue: "—",
     noValueLabel: "Sin datos",
   },
+  /** Reading the machine (OS, CPU, memory, volumes): shared by Inicio and Almacenamiento. */
+  overview: {
+    loading: "Leyendo información del sistema…",
+    loadingDrives: "Leyendo unidades…",
+    refresh: "Actualizar",
+    refreshing: "Actualizando…",
+    refreshLabel: "Actualizar información del sistema",
+    lastUpdated: (time: string) => `Actualizado a las ${time}`,
+    retry: "Reintentar",
+    sections: {
+      os: "Windows",
+      cpu: "Procesador",
+      memory: "Memoria",
+      device: "Equipo",
+      storage: "Unidades",
+    },
+    notice: {
+      errorTitle: "No se pudo leer la información del sistema",
+      errorDescription: "No se modificó nada en el equipo. Podés volver a intentarlo.",
+      staleTitle: "No se pudo actualizar",
+      staleDescription: (time: string) => `Se muestran los datos leídos a las ${time}.`,
+      partialTitle: "Información parcial",
+      partialDescription: (sections: string) => `No se pudo leer: ${sections}.`,
+    },
+  },
   /**
    * The three reasons a panel can have nothing to show. They must never be
    * mixed: "not implemented" is about the product, "not analyzed" is about the
@@ -58,12 +83,13 @@ export const es = {
     storage: {
       label: "Almacenamiento",
       description: "Qué ocupa espacio en cada unidad.",
-      emptyTitle: "Mapa de espacio por unidad",
+      emptyTitle: "Análisis de carpetas y archivos",
       emptyDescription:
-        "Mostrará las carpetas que más ocupan en cada unidad. El análisis será siempre de solo lectura.",
+        "Hoy podés ver el uso de cada unidad. Las carpetas que más ocupan, los archivos pesados y los duplicados llegan con el motor de análisis, siempre de solo lectura.",
       capabilities: [
-        "Uso por unidad y por carpeta",
+        "Uso por carpeta de cada unidad",
         "Los archivos más grandes, ordenados",
+        "Archivos duplicados",
         "Sin modificar nada durante el análisis",
       ],
     },
@@ -104,6 +130,19 @@ export const es = {
       ],
     },
   },
+  storagePage: {
+    summaryLabel: "Resumen de almacenamiento",
+    total: "Capacidad total",
+    used: "Usado",
+    free: "Libre",
+    volumes: (count: number) => (count === 1 ? "1 unidad local" : `${count} unidades locales`),
+    excluded: (count: number) =>
+      count === 1
+        ? "1 unidad sin capacidad legible, no incluida en los totales"
+        : `${count} unidades sin capacidad legible, no incluidas en los totales`,
+    note: "Cada unidad es un volumen de Windows: dos letras pueden estar en el mismo disco físico. Los valores son los accesibles para tu usuario.",
+    drivesTitle: "Unidades",
+  },
   dashboard: {
     engine: {
       label: "Motor de análisis",
@@ -136,11 +175,21 @@ export const es = {
     },
     storage: {
       title: "Unidades",
-      emptyTitle: "Lectura de unidades",
-      emptyDescription: "Cada disco del equipo aparecerá acá con su espacio libre.",
+      emptyTitle: "No se detectaron unidades locales",
+      emptyDescription: "No hay discos fijos ni extraíbles con medio disponible para mostrar.",
       usage: (used: string, total: string) => `${used} de ${total}`,
       free: (free: string) => `${free} libres`,
-      usageLabel: (label: string) => `Espacio usado en ${label}`,
+      percentUsed: (percent: string) => `${percent} ocupado`,
+      unnamed: "Disco local",
+      driveName: (label: string, letter: string) => `${label} (${letter})`,
+      systemBadge: "Sistema",
+      removableBadge: "Extraíble",
+      kind: { ssd: "SSD", hdd: "HDD" },
+      levelWarning: "Ocupación alta",
+      levelCritical: "Ocupación crítica",
+      capacityUnavailable: "No se pudo leer la capacidad de esta unidad.",
+      volumeFree: (free: string) =>
+        `${free} libres en todo el volumen; tu usuario tiene un límite menor (cuota de disco).`,
     },
     system: {
       title: "Sistema",
@@ -149,6 +198,25 @@ export const es = {
         cpu: "Procesador",
         memory: "Memoria",
         device: "Equipo",
+      },
+      loadingValue: "Leyendo…",
+      os: {
+        release: (release: string) => `Versión ${release}`,
+        build: (build: number) => `compilación ${build}`,
+        architecture: { x64: "64 bits (x64)", arm64: "64 bits (ARM64)", x86: "32 bits (x86)" },
+      },
+      cpu: {
+        physicalCores: (count: number) =>
+          count === 1 ? "1 núcleo físico" : `${count} núcleos físicos`,
+        logicalProcessors: (count: number) =>
+          count === 1 ? "1 procesador lógico" : `${count} procesadores lógicos`,
+      },
+      memory: {
+        usage: (used: string, usable: string) => `${used} en uso de ${usable} utilizables`,
+        detail: (percent: string, available: string) =>
+          `${percent} de uso · ${available} disponibles`,
+        installed: (installed: string) => `${installed} instalados`,
+        reserved: (reserved: string) => `${reserved} reservados por hardware y firmware`,
       },
     },
     activity: {

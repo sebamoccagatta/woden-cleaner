@@ -1,0 +1,52 @@
+//! Win32 adapters for the read-only system information. Every `unsafe` block
+//! in the crate lives under `platform/` with its `// SAFETY:` justification.
+//!
+//! Only query APIs are used: no process is spawned, nothing is written,
+//! no file or directory is enumerated, and no administrator rights are needed.
+
+mod machine;
+mod registry;
+mod volumes;
+mod wide;
+
+use windows_sys::Win32::Foundation::GetLastError;
+
+use crate::system::{ProbeError, RawCpu, RawDrive, RawMemory, RawOs, SystemProbe};
+
+/// Reads the real machine through Win32.
+pub struct WindowsProbe;
+
+impl SystemProbe for WindowsProbe {
+    fn os(&self) -> Result<RawOs, ProbeError> {
+        machine::os()
+    }
+
+    fn cpu(&self) -> Result<RawCpu, ProbeError> {
+        machine::cpu()
+    }
+
+    fn memory(&self) -> Result<RawMemory, ProbeError> {
+        machine::memory()
+    }
+
+    fn device_name(&self) -> Result<String, ProbeError> {
+        machine::device_name()
+    }
+
+    fn drives(&self) -> Result<Vec<RawDrive>, ProbeError> {
+        volumes::drives()
+    }
+}
+
+/// Last Win32 error of the calling thread, for diagnostics only.
+fn last_error() -> Option<u32> {
+    // SAFETY: `GetLastError` has no preconditions and only reads thread-local state.
+    Some(unsafe { GetLastError() })
+}
+
+fn failure(operation: &'static str) -> ProbeError {
+    ProbeError {
+        operation,
+        code: last_error(),
+    }
+}

@@ -1,85 +1,245 @@
-import { render, screen, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
-import { DashboardPage } from "./DashboardPage";
-import type { DriveInfo } from "./types";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { messages } from "../../shared/i18n";
+import { GIB, deferred, makeOverview } from "../../tests/overviewFixtures";
+import { SystemOverviewProvider } from "../system-overview";
+import { fetchSystemOverview } from "../system-overview/service";
+import { DashboardPage } from "./DashboardPage";
 
-const GIB = 1024 ** 3;
+vi.mock("../system-overview/service", () => ({ fetchSystemOverview: vi.fn() }));
+const fetchMock = vi.mocked(fetchSystemOverview);
 
-// Test-only fixture: proves the layout can render real drives once a service provides them.
-const drives: readonly DriveInfo[] = [
-  { id: "d1", label: "Sistema", mountPoint: "C:", totalBytes: 500 * GIB, usedBytes: 200 * GIB },
-  { id: "d2", label: "Datos", mountPoint: "D:", totalBytes: 1000 * GIB, usedBytes: 900 * GIB },
-];
+function renderDashboard() {
+  return render(
+    <SystemOverviewProvider>
+      <DashboardPage />
+    </SystemOverviewProvider>,
+  );
+}
 
-describe("DashboardPage", () => {
-  it("disables the scan action because no scan engine exists yet", () => {
-    render(<DashboardPage />);
+const systemCard = () => screen.getByRole("region", { name: messages.dashboard.system.title });
+const drivesCard = () => screen.getByRole("region", { name: messages.dashboard.storage.title });
+const refreshButton = () => screen.getByRole("button", { name: messages.overview.refreshLabel });
+
+beforeEach(() => {
+  fetchMock.mockReset();
+  fetchMock.mockResolvedValue(makeOverview());
+});
+
+describe("DashboardPage: scan area", () => {
+  it("keeps the scan action disabled because no scan engine exists yet", async () => {
+    renderDashboard();
     const action = screen.getByRole("button", { name: messages.dashboard.scan.action });
     expect(action).toBeDisabled();
     expect(action).toHaveAccessibleDescription(messages.dashboard.scan.actionUnavailable);
+    expect(action).toHaveClass("disabled:border-dashed", "disabled:cursor-not-allowed");
+    await waitFor(() => expect(refreshButton()).toBeEnabled());
   });
 
-  it("shows the engine status once, in the page header", () => {
-    render(<DashboardPage />);
+  it("shows the engine status once, in the page header", async () => {
+    renderDashboard();
     const { label, unavailable } = messages.dashboard.engine;
     expect(screen.getAllByText(`${label}: ${unavailable}`)).toHaveLength(1);
+    await waitFor(() => expect(refreshButton()).toBeEnabled());
   });
 
-  it("never shows fabricated figures: metrics and system fields are dashes", () => {
-    render(<DashboardPage />);
+  it("keeps the analysis metrics as dashes: reading the machine is not a scan", async () => {
+    renderDashboard();
     const metrics = screen.getByRole("region", { name: messages.dashboard.metrics.label });
     expect(
       within(metrics).getAllByRole("img", { name: messages.common.noValueLabel }),
     ).toHaveLength(3);
-
-    const system = screen.getByRole("region", { name: messages.dashboard.system.title });
-    expect(within(system).getAllByRole("img", { name: messages.common.noValueLabel })).toHaveLength(
-      4,
-    );
-    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
-  });
-
-  it("tells 'not analyzed' apart from 'feature not implemented' and never claims 'no results'", () => {
-    render(<DashboardPage />);
-    const metrics = screen.getByRole("region", { name: messages.dashboard.metrics.label });
     expect(within(metrics).getAllByText(messages.states.notAnalyzed.label)).toHaveLength(2);
     expect(within(metrics).getAllByText(messages.states.notImplemented.label)).toHaveLength(1);
-    // "No results" means an analysis ran and found nothing: impossible while no engine exists.
-    expect(screen.queryByText(messages.states.noResults.label)).not.toBeInTheDocument();
+    await waitFor(() => expect(refreshButton()).toBeEnabled());
   });
 
-  it("marks the scan button as inert with a dashed border", () => {
-    render(<DashboardPage />);
-    const action = screen.getByRole("button", { name: messages.dashboard.scan.action });
-    expect(action).toHaveClass("disabled:border-dashed", "disabled:cursor-not-allowed");
-  });
-
-  it("shows a single empty state for storage when there are no drives", () => {
-    render(<DashboardPage />);
-    expect(screen.getByText(messages.dashboard.storage.emptyTitle)).toBeInTheDocument();
-  });
-
-  it("renders one gauge per drive when the service provides them", () => {
-    render(<DashboardPage drives={drives} />);
-    expect(screen.queryByText(messages.dashboard.storage.emptyTitle)).not.toBeInTheDocument();
-
-    const gauges = screen.getAllByRole("progressbar");
-    expect(gauges).toHaveLength(2);
-    expect(screen.getByRole("progressbar", { name: "Sistema (C:)" })).toHaveAttribute(
-      "aria-valuenow",
-      String(200 * GIB),
-    );
-    expect(screen.getByText("200.0 GB de 500.0 GB")).toBeInTheDocument();
-    expect(screen.getByText("300.0 GB libres")).toBeInTheDocument();
-  });
-
-  it("keeps the safety pledges, including their full sentence for assistive tech", () => {
-    render(<DashboardPage />);
+  it("keeps the safety pledges, including their full sentence for assistive tech", async () => {
+    renderDashboard();
     const safety = screen.getByRole("region", { name: messages.dashboard.safety.label });
     for (const item of messages.dashboard.safety.items) {
       expect(within(safety).getByText(item.title, { exact: false })).toBeInTheDocument();
       expect(within(safety).getByText(item.description, { exact: false })).toBeInTheDocument();
     }
+    await waitFor(() => expect(refreshButton()).toBeEnabled());
+  });
+});
+
+describe("DashboardPage: loading", () => {
+  it("shows loading placeholders instead of figures while the first read runs", () => {
+    fetchMock.mockReturnValue(deferred<ReturnType<typeof makeOverview>>().promise);
+    renderDashboard();
+
+    expect(within(systemCard()).getAllByText(messages.dashboard.system.loadingValue)).toHaveLength(
+      4,
+    );
+    expect(within(drivesCard()).getByText(messages.overview.loadingDrives)).toBeInTheDocument();
+    expect(screen.queryByRole("progressbar")).not.toBeInTheDocument();
+    expect(refreshButton()).toBeDisabled();
+    expect(refreshButton()).toHaveTextContent(messages.overview.refreshing);
+  });
+});
+
+describe("DashboardPage: loaded data", () => {
+  it("shows the real system information", async () => {
+    renderDashboard();
+    const system = systemCard();
+
+    expect(await within(system).findByText("Windows 11 Pro")).toBeInTheDocument();
+    expect(
+      within(system).getByText("Versión 24H2 · compilación 26100 · 64 bits (x64)"),
+    ).toBeInTheDocument();
+    expect(within(system).getByText("Test CPU @ 3.0GHz")).toBeInTheDocument();
+    expect(
+      within(system).getByText("6 núcleos físicos · 12 procesadores lógicos"),
+    ).toBeInTheDocument();
+    expect(within(system).getByText("12,0 GiB en uso de 16,0 GiB utilizables")).toBeInTheDocument();
+    expect(
+      within(system).getByText("75 % de uso · 4,0 GiB disponibles · 16,0 GiB instalados"),
+    ).toBeInTheDocument();
+    expect(within(system).getByText("TEST-PC")).toBeInTheDocument();
+    expect(within(system).queryByRole("img", { name: messages.common.noValueLabel })).toBeNull();
+  });
+
+  it("renders one gauge per volume with used, total and free space", async () => {
+    renderDashboard();
+    const drives = drivesCard();
+
+    expect(
+      await within(drives).findByRole("progressbar", { name: "Windows (C:)" }),
+    ).toHaveAttribute("aria-valuenow", String(200 * GIB));
+    expect(within(drives).getAllByRole("progressbar")).toHaveLength(2);
+    expect(within(drives).getByText("200,0 GiB de 500,0 GiB")).toBeInTheDocument();
+    expect(
+      within(drives).getByText("300,0 GiB libres · 40 % ocupado · NTFS · SSD"),
+    ).toBeInTheDocument();
+    expect(within(drives).getByText(messages.dashboard.storage.systemBadge)).toBeInTheDocument();
+    expect(
+      within(drives).getByText("100,0 GiB libres · 90 % ocupado · NTFS · HDD"),
+    ).toBeInTheDocument();
+  });
+
+  it("shows when the information was last updated", async () => {
+    renderDashboard();
+    expect(await screen.findByText(/^Actualizado a las \d{2}:\d{2}:\d{2}$/)).toBeInTheDocument();
+  });
+
+  it("flags a volume above the warning threshold with text, not only color", async () => {
+    renderDashboard();
+    const drives = drivesCard();
+    await within(drives).findByRole("progressbar", { name: "Datos (D:)" });
+    expect(within(drives).getAllByText(messages.dashboard.storage.levelWarning)).toHaveLength(1);
+    expect(within(drives).queryByText(messages.dashboard.storage.levelCritical)).toBeNull();
+  });
+
+  it("says so when no local volume was detected, as a result and not as a missing feature", async () => {
+    fetchMock.mockResolvedValue(makeOverview({ storage: { drives: [] } }));
+    renderDashboard();
+    expect(
+      await within(drivesCard()).findByText(messages.dashboard.storage.emptyTitle),
+    ).toBeInTheDocument();
+    expect(within(drivesCard()).getByText(messages.states.noResults.label)).toBeInTheDocument();
+  });
+});
+
+describe("DashboardPage: partial information", () => {
+  it("shows what is available, dashes for what is not, and explains the gap", async () => {
+    fetchMock.mockResolvedValue(makeOverview({ cpu: null, unavailable: ["cpu"] }));
+    renderDashboard();
+
+    expect(await screen.findByText(messages.overview.notice.partialTitle)).toBeInTheDocument();
+    expect(
+      screen.getByText(messages.overview.notice.partialDescription("procesador")),
+    ).toBeInTheDocument();
+
+    const system = systemCard();
+    expect(within(system).getByText("Windows 11 Pro")).toBeInTheDocument();
+    expect(within(system).getByText("TEST-PC")).toBeInTheDocument();
+    expect(within(system).getAllByRole("img", { name: messages.common.noValueLabel })).toHaveLength(
+      1,
+    );
+  });
+
+  it("keeps a volume whose capacity could not be read, without inventing figures", async () => {
+    const overview = makeOverview();
+    const [first] = overview.storage?.drives ?? [];
+    overview.storage = { drives: first ? [{ ...first, capacity: null }] : [] };
+    fetchMock.mockResolvedValue(overview);
+    renderDashboard();
+
+    const drives = drivesCard();
+    expect(
+      await within(drives).findByText(messages.dashboard.storage.capacityUnavailable),
+    ).toBeInTheDocument();
+    expect(within(drives).queryByRole("progressbar")).toBeNull();
+    expect(within(drives).getByText("Windows (C:)")).toBeInTheDocument();
+  });
+});
+
+describe("DashboardPage: errors", () => {
+  it("shows a recoverable error when the first read fails and lets the user retry", async () => {
+    const user = userEvent.setup();
+    fetchMock.mockRejectedValueOnce(new Error("boom")).mockResolvedValueOnce(makeOverview());
+    renderDashboard();
+
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText(messages.overview.notice.errorTitle)).toBeInTheDocument();
+    expect(
+      within(systemCard()).getAllByRole("img", { name: messages.common.noValueLabel }),
+    ).toHaveLength(4);
+    expect(screen.queryByText("boom")).not.toBeInTheDocument();
+
+    await user.click(within(alert).getByRole("button", { name: messages.overview.retry }));
+    expect(await within(systemCard()).findByText("TEST-PC")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("keeps the last data visible when a refresh fails", async () => {
+    const user = userEvent.setup();
+    fetchMock.mockResolvedValueOnce(makeOverview()).mockRejectedValueOnce(new Error("boom"));
+    renderDashboard();
+    await within(systemCard()).findByText("TEST-PC");
+
+    await user.click(refreshButton());
+    expect(await screen.findByText(messages.overview.notice.staleTitle)).toBeInTheDocument();
+    expect(within(systemCard()).getByText("TEST-PC")).toBeInTheDocument();
+    expect(
+      screen.getByText(/^Se muestran los datos leídos a las \d{2}:\d{2}:\d{2}\.$/),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("DashboardPage: manual refresh", () => {
+  it("reads again on demand and only then", async () => {
+    const user = userEvent.setup();
+    renderDashboard();
+    await within(systemCard()).findByText("TEST-PC");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    fetchMock.mockResolvedValue(makeOverview({ deviceName: "OTHER-PC" }));
+    await user.click(refreshButton());
+    expect(await within(systemCard()).findByText("OTHER-PC")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("prevents duplicate requests: the control is disabled while a read is in flight", async () => {
+    const user = userEvent.setup();
+    renderDashboard();
+    await within(systemCard()).findByText("TEST-PC");
+
+    const pending = deferred<ReturnType<typeof makeOverview>>();
+    fetchMock.mockReturnValue(pending.promise);
+    await user.click(refreshButton());
+    await user.click(refreshButton());
+    await user.click(refreshButton());
+
+    expect(refreshButton()).toBeDisabled();
+    expect(refreshButton()).toHaveAttribute("aria-busy", "true");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    pending.resolve(makeOverview());
+    await waitFor(() => expect(refreshButton()).toBeEnabled());
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
