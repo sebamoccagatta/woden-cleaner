@@ -26,6 +26,7 @@ Documentos de referencia (leer el que aplique, no duplicarlos acá):
 ```powershell
 pnpm install              # dependencias
 pnpm tauri dev            # app en desarrollo
+pnpm tauri:icon <png>     # regenera los iconos de la app desde un PNG o SVG cuadrado
 pnpm format               # Prettier (escribe)
 pnpm format:check
 pnpm lint                 # ESLint, 0 warnings

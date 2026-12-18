@@ -205,6 +205,11 @@ Nunca se ejecutan pruebas destructivas sobre rutas reales del usuario. Los tests
 - Un módulo nace cuando una rama de funcionalidad lo necesita, con código real y tests.
 - Este documento es la referencia del destino: si una implementación necesita desviarse, se actualiza este archivo en la misma rama.
 
+## Identidad e iconos
+
+- **En la interfaz:** la marca vive solo en `src/shared/components/BrandMark.tsx` (runa ᚨ). Es el único punto a cambiar cuando exista el logo oficial.
+- **Iconos de la aplicación** (`src-tauri/icons/`, exe, instalador y ventana): hoy son los de la plantilla de Tauri, solo como marcador de posición. Para reemplazarlos, colocar el icono oficial (PNG cuadrado o SVG con transparencia; se recomienda 1024×1024) fuera de `src-tauri/icons/` y ejecutar `pnpm tauri:icon <ruta.png>`. La lista `bundle.icon` de `tauri.conf.json` ya referencia los archivos que se regeneran, así que no requiere cambios.
+
 ## Estado actual
 
-La base actual es la plantilla de Tauri 2 con herramientas de calidad configuradas: un comando de ejemplo (`greet`) y el plugin `opener`. La primera funcionalidad real (`feat/app-shell`) reemplazará la plantilla y empezará a materializar esta estructura.
+`feat/app-shell` reemplazó la plantilla: shell de navegación, dashboard sin datos reales, capa IPC tipada vacía y Tauri endurecido (CSP estricta, capabilities sin permisos). Todavía no existe ningún comando Rust ni lógica de escaneo o limpieza; los módulos de backend de este documento se crean con `feat/system-overview` y `feat/scan-engine`.
