@@ -3,17 +3,30 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { messages } from "../../shared/i18n";
 import { GIB, deferred, makeOverview } from "../../tests/overviewFixtures";
+import { makeStatus, makeSummary } from "../../tests/scanFixtures";
+import { ScanProvider } from "../scan";
+import * as scanService from "../scan/service";
 import { SystemOverviewProvider } from "../system-overview";
 import { fetchSystemOverview } from "../system-overview/service";
 import { DashboardPage } from "./DashboardPage";
 
 vi.mock("../system-overview/service", () => ({ fetchSystemOverview: vi.fn() }));
+vi.mock("../scan/service", () => ({
+  startScan: vi.fn(),
+  fetchScanStatus: vi.fn(),
+  cancelScan: vi.fn(),
+  fetchScanSummary: vi.fn(),
+  fetchScanCandidates: vi.fn(),
+}));
 const fetchMock = vi.mocked(fetchSystemOverview);
+const scan = vi.mocked(scanService);
 
 function renderDashboard() {
   return render(
     <SystemOverviewProvider>
-      <DashboardPage />
+      <ScanProvider>
+        <DashboardPage />
+      </ScanProvider>
     </SystemOverviewProvider>,
   );
 }
@@ -25,23 +38,72 @@ const refreshButton = () => screen.getByRole("button", { name: messages.overview
 beforeEach(() => {
   fetchMock.mockReset();
   fetchMock.mockResolvedValue(makeOverview());
+  scan.fetchScanStatus.mockReset().mockResolvedValue(makeStatus());
+  scan.startScan.mockReset();
+  scan.cancelScan.mockReset();
+  scan.fetchScanSummary.mockReset();
 });
 
 describe("DashboardPage: scan area", () => {
-  it("keeps the scan action disabled because no scan engine exists yet", async () => {
+  it("enables the scan action once the engine answers, and never scans by itself", async () => {
     renderDashboard();
     const action = screen.getByRole("button", { name: messages.dashboard.scan.action });
-    expect(action).toBeDisabled();
-    expect(action).toHaveAccessibleDescription(messages.dashboard.scan.actionUnavailable);
-    expect(action).toHaveClass("disabled:border-dashed", "disabled:cursor-not-allowed");
+    await waitFor(() => expect(action).toBeEnabled());
+    expect(action).toHaveAccessibleDescription(messages.dashboard.scan.helper);
+    expect(scan.startScan).not.toHaveBeenCalled();
     await waitFor(() => expect(refreshButton()).toBeEnabled());
   });
 
   it("shows the engine status once, in the page header", async () => {
     renderDashboard();
-    const { label, unavailable } = messages.dashboard.engine;
-    expect(screen.getAllByText(`${label}: ${unavailable}`)).toHaveLength(1);
+    const { label, ready } = messages.dashboard.engine;
+    expect(screen.getAllByText(`${label}: ${ready}`)).toHaveLength(1);
     await waitFor(() => expect(refreshButton()).toBeEnabled());
+  });
+
+  it("starts a scan with the selected known categories only", async () => {
+    scan.startScan.mockResolvedValue(
+      makeStatus({ sessionId: "scan-1", state: "completed", categories: ["user-temp"] }),
+    );
+    scan.fetchScanSummary.mockResolvedValue(makeSummary());
+    const user = userEvent.setup();
+    renderDashboard();
+    const action = screen.getByRole("button", { name: messages.dashboard.scan.action });
+    await waitFor(() => expect(action).toBeEnabled());
+    for (const id of ["windows-temp", "thumbnail-cache", "error-reports"] as const) {
+      await user.click(
+        screen.getByRole("checkbox", { name: new RegExp(messages.scan.categories[id].label) }),
+      );
+    }
+    await user.click(action);
+    expect(scan.startScan).toHaveBeenCalledWith(["user-temp"]);
+    const metrics = screen.getByRole("region", { name: messages.dashboard.metrics.label });
+    await waitFor(() => expect(within(metrics).getByText("3")).toBeInTheDocument());
+    expect(within(metrics).getByText("8,0 KiB")).toBeInTheDocument();
+    expect(screen.getByText(messages.scan.outcome.completed)).toBeInTheDocument();
+  });
+
+  it("blocks starting without categories", async () => {
+    const user = userEvent.setup();
+    renderDashboard();
+    const action = screen.getByRole("button", { name: messages.dashboard.scan.action });
+    await waitFor(() => expect(action).toBeEnabled());
+    for (const checkbox of screen.getAllByRole("checkbox")) await user.click(checkbox);
+    expect(action).toBeDisabled();
+    expect(screen.getByText(messages.dashboard.scan.noCategory)).toBeInTheDocument();
+  });
+
+  it("shows a start failure without touching anything else", async () => {
+    scan.startScan.mockRejectedValue({
+      code: "scanAlreadyRunning",
+      message: "Ya hay un análisis en curso.",
+    });
+    const user = userEvent.setup();
+    renderDashboard();
+    const action = screen.getByRole("button", { name: messages.dashboard.scan.action });
+    await waitFor(() => expect(action).toBeEnabled());
+    await user.click(action);
+    expect(await screen.findByRole("alert")).toHaveTextContent(messages.scan.errors.start);
   });
 
   it("keeps the analysis metrics as dashes: reading the machine is not a scan", async () => {
