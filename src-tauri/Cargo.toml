@@ -26,11 +26,15 @@ serde_json = "1"
 
 # Raw Win32 bindings (Microsoft, no runtime code). Same version Tauri's own
 # dependencies already compile, so it adds no second copy. Features are
-# limited to the read-only queries used by `platform::windows`
-# (`Win32_UI_Shell` + `Win32_System_Com`: known folders and freeing their path).
+# limited to what `platform::windows` uses (`Win32_UI_Shell` +
+# `Win32_System_Com`: known folders and freeing their path;
+# `Wdk_Foundation` + `Wdk_Storage_FileSystem`: `NtCreateFile` relative to a
+# directory handle, for the cleanup executor).
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.61"
 features = [
+  "Wdk_Foundation",
+  "Wdk_Storage_FileSystem",
   "Wdk_System_SystemServices",
   "Win32_Foundation",
   "Win32_Security",
@@ -45,6 +49,13 @@ features = [
   "Win32_System_WindowsProgramming",
   "Win32_UI_Shell",
 ]
+
+# Test builds only: image and data sections over the tests' own fixture files
+# (`platform::windows::cleanup::tests`). Same crate and version, so the lock
+# file and the production binary are unchanged.
+[target.'cfg(windows)'.dev-dependencies.windows-sys]
+version = "0.61"
+features = ["Win32_System_Memory"]
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

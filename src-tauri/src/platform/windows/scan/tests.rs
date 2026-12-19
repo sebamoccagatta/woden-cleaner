@@ -1,12 +1,12 @@
-//! Real file-system tests. Every fixture lives in a fresh directory created by
-//! the test itself under the system temporary folder and removed afterwards;
+//! Real file-system tests. Every fixture lives in a fresh directory created
+//! exclusively by the test itself under the system temporary folder and
+//! removed afterwards only if it is still that same folder (`FixtureDir`);
 //! no user data is read or touched. Junctions are created with
 //! `FSCTL_SET_REPARSE_POINT`, which needs no administrator rights. Symbolic
 //! links need Developer Mode or elevation: without them that test reports
 //! itself as skipped instead of elevating.
 
 use std::fs;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::GENERIC_WRITE;
@@ -22,39 +22,33 @@ const MOUNT_POINT_TAG: u32 = 0xA000_0003;
 const SYMLINK_TAG: u32 = 0xA000_000C;
 const DAY: i64 = 864_000_000_000;
 
-static COUNTER: AtomicU32 = AtomicU32::new(0);
-
 /// A temporary directory owned by one test, addressed by its canonical path.
-struct Tree {
-    root: String,
+pub(crate) struct Tree {
+    pub(crate) root: String,
+    _dir: crate::platform::windows::FixtureDir,
 }
 
 impl Tree {
-    fn new(label: &str) -> Self {
-        let unique = format!(
-            "woden-scan-test-{label}-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        let raw = std::env::temp_dir().join(unique);
-        fs::create_dir_all(&raw).expect("creates the fixture root");
-        let raw = raw
+    pub(crate) fn new(label: &str) -> Self {
+        let dir = crate::platform::windows::FixtureDir::new(&format!("scan-{label}"));
+        let raw = dir
+            .path()
             .to_str()
             .expect("utf-8 temp path")
             .trim_end_matches('\\')
             .to_owned();
         let root = open_root(&raw).expect("fixture root opens").canonical;
-        Self { root }
+        Self { root, _dir: dir }
     }
 
-    fn path(&self, relative: &str) -> String {
+    pub(crate) fn path(&self, relative: &str) -> String {
         relative
             .split('\\')
             .filter(|part| !part.is_empty())
             .fold(self.root.clone(), |acc, part| join(&acc, part))
     }
 
-    fn file(&self, relative: &str, bytes: &[u8]) -> String {
+    pub(crate) fn file(&self, relative: &str, bytes: &[u8]) -> String {
         let path = self.path(relative);
         if let Some((parent, _)) = path.rsplit_once('\\') {
             fs::create_dir_all(parent).expect("creates parents");
@@ -63,22 +57,15 @@ impl Tree {
         path
     }
 
-    fn dir(&self, relative: &str) -> String {
+    pub(crate) fn dir(&self, relative: &str) -> String {
         let path = self.path(relative);
         fs::create_dir_all(&path).expect("creates dir");
         path
     }
 }
 
-impl Drop for Tree {
-    fn drop(&mut self) {
-        // `remove_dir_all` removes junctions without following them.
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
 /// Turns the empty directory `link` into a junction to `target` (test only).
-fn create_junction(link: &str, target: &str) {
+pub(crate) fn create_junction(link: &str, target: &str) {
     fs::create_dir(link).expect("creates the junction directory");
     let wide = to_wide(link);
     // SAFETY: `wide` is NUL-terminated; the handle is opened with write access only

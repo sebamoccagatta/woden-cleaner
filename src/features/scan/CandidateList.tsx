@@ -50,11 +50,24 @@ const SORT_OPTIONS: SortOption[] = CANDIDATE_SORTS.flatMap((sort) => [
 const FIELD =
   "min-w-0 rounded-md border border-ridge bg-fjord-deep px-3 py-1.5 text-sm text-snow placeholder:text-mist";
 
+/**
+ * Selection by candidate id, owned by the caller so it survives paging,
+ * searching, filtering and switching categories.
+ */
+export interface CandidateSelectionControls {
+  isSelected: (id: string) => boolean;
+  toggle: (candidate: Candidate) => void;
+  /** The plan limit was reached: only deselecting is possible. */
+  full: boolean;
+}
+
 interface CandidateListProps {
   sessionId: string;
   category: ScanCategoryId;
   /** Totals of the category, used to label the filter options. */
   report?: CategoryReport;
+  /** Without it the list is read-only. */
+  selection?: CandidateSelectionControls;
 }
 
 /** Result of the last finished request, tagged with the request it answers. */
@@ -70,8 +83,36 @@ function bytes(value: number | null): string {
     : (formatBytes(value) ?? messages.scan.candidate.unknown);
 }
 
-function CandidateRow({ candidate }: { candidate: Candidate }) {
+function SelectBox({
+  candidate,
+  selection,
+}: {
+  candidate: Candidate;
+  selection: CandidateSelectionControls;
+}) {
+  const selected = selection.isSelected(candidate.id);
+  const allowed = candidate.cleanup.authorizable && (selected || !selection.full);
+  return (
+    <input
+      type="checkbox"
+      checked={selected}
+      disabled={!allowed}
+      aria-label={messages.cleanupPage.selection.select(candidate.name)}
+      onChange={() => selection.toggle(candidate)}
+      className="mt-1 size-4 shrink-0 accent-ice disabled:opacity-40"
+    />
+  );
+}
+
+function CandidateRow({
+  candidate,
+  selection,
+}: {
+  candidate: Candidate;
+  selection?: CandidateSelectionControls;
+}) {
   const t = messages.scan;
+  const blocked = candidate.cleanup.blocked;
   const counts = candidate.eligibility === "eligible" || candidate.eligibility === "needsReview";
   const details: [string, string][] = [
     [t.candidate.logical, bytes(candidate.logicalBytes)],
@@ -85,43 +126,51 @@ function CandidateRow({ candidate }: { candidate: Candidate }) {
   const age = candidate.ageDays === null ? t.ageUnknown : t.age(candidate.ageDays);
 
   return (
-    <li className="min-w-0 border-b border-ridge/60 py-2 last:border-b-0">
-      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1">
-        <div className="min-w-0">
-          <p className="truncate font-mono text-sm text-snow">{candidate.name}</p>
-          <p className="truncate text-xs text-mist" title={candidate.displayPath}>
-            {candidate.displayPath}
-          </p>
-        </div>
-        <div className="flex shrink-0 flex-wrap gap-1.5">
-          <Badge tone={riskTone[candidate.risk]}>{t.risk[candidate.risk]}</Badge>
-          <Badge tone={eligibilityTone[candidate.eligibility]}>
-            {t.eligibility[candidate.eligibility]}
-          </Badge>
-        </div>
-      </div>
-      <p className="mt-0.5 text-xs text-frost">
-        {t.reason[candidate.reason]} · {age}
-      </p>
-      {candidate.eligibilityReason ? (
-        <p
-          className={
-            candidate.eligibility === "protected"
-              ? "mt-0.5 text-xs text-ember"
-              : "mt-0.5 text-xs text-amber"
-          }
-        >
-          {t.eligibilityReason[candidate.eligibilityReason]}
-        </p>
-      ) : null}
-      <dl className="mt-1 flex flex-wrap gap-x-5 gap-y-0.5 text-xs">
-        {details.map(([label, value]) => (
-          <div key={label} className="flex gap-1.5">
-            <dt className="text-mist">{label}</dt>
-            <dd className="font-mono text-frost tabular-nums">{value}</dd>
+    <li className="flex min-w-0 gap-3 border-b border-ridge/60 py-2 last:border-b-0">
+      {selection ? <SelectBox candidate={candidate} selection={selection} /> : null}
+      <div className="min-w-0 grow">
+        <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1">
+          <div className="min-w-0">
+            <p className="truncate font-mono text-sm text-snow">{candidate.name}</p>
+            <p className="truncate text-xs text-mist" title={candidate.displayPath}>
+              {candidate.displayPath}
+            </p>
           </div>
-        ))}
-      </dl>
+          <div className="flex shrink-0 flex-wrap gap-1.5">
+            <Badge tone={riskTone[candidate.risk]}>{t.risk[candidate.risk]}</Badge>
+            <Badge tone={eligibilityTone[candidate.eligibility]}>
+              {t.eligibility[candidate.eligibility]}
+            </Badge>
+          </div>
+        </div>
+        <p className="mt-0.5 text-xs text-frost">
+          {t.reason[candidate.reason]} · {age}
+        </p>
+        {candidate.eligibilityReason ? (
+          <p
+            className={
+              candidate.eligibility === "protected"
+                ? "mt-0.5 text-xs text-ember"
+                : "mt-0.5 text-xs text-amber"
+            }
+          >
+            {t.eligibilityReason[candidate.eligibilityReason]}
+          </p>
+        ) : null}
+        <dl className="mt-1 flex flex-wrap gap-x-5 gap-y-0.5 text-xs">
+          {details.map(([label, value]) => (
+            <div key={label} className="flex gap-1.5">
+              <dt className="text-mist">{label}</dt>
+              <dd className="font-mono text-frost tabular-nums">{value}</dd>
+            </div>
+          ))}
+        </dl>
+        {selection && blocked ? (
+          <p className="mt-0.5 text-xs text-mist">
+            {messages.cleanupPage.selection.blocked(messages.cleanupPage.blocked[blocked])}
+          </p>
+        ) : null}
+      </div>
     </li>
   );
 }
@@ -161,7 +210,7 @@ function Pager({ label, offset, total, busy, onMove }: PagerProps) {
  * filter and order are applied by the backend to the whole category; only one
  * page is ever in memory here.
  */
-export function CandidateList({ sessionId, category, report }: CandidateListProps) {
+export function CandidateList({ sessionId, category, report, selection }: CandidateListProps) {
   const t = messages.scan.list;
   const titleId = useId();
   const searchId = useId();
@@ -334,7 +383,7 @@ export function CandidateList({ sessionId, category, report }: CandidateListProp
         {page && page.items.length > 0 ? (
           <ul>
             {page.items.map((candidate) => (
-              <CandidateRow key={candidate.id} candidate={candidate} />
+              <CandidateRow key={candidate.id} candidate={candidate} selection={selection} />
             ))}
           </ul>
         ) : null}

@@ -21,6 +21,7 @@ use super::models::{
 use super::port::ScanPlatform;
 use super::store::{CandidateStore, Found, Offer};
 use super::walker::{Context, Progress, RootTask, Stop, scan_root};
+use crate::activity::{Activity, Gate};
 use crate::safety::{join, validate_root};
 
 /// Largest page of candidates a single call may return.
@@ -53,6 +54,8 @@ pub enum ScanError {
     InvalidArgument,
     /// Candidates are served only once the session has finished.
     InProgress,
+    /// A cleanup execution holds the file-system gate.
+    CleanupRunning,
     Internal,
 }
 
@@ -61,6 +64,7 @@ pub struct ScanManager<P: ScanPlatform> {
     limits: Limits,
     slot: Mutex<Option<Arc<Session>>>,
     sequence: AtomicU64,
+    gate: Arc<Gate>,
 }
 
 struct Session {
@@ -87,12 +91,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl<P: ScanPlatform> ScanManager<P> {
+    #[cfg(test)]
     pub fn new(platform: P, limits: Limits) -> Self {
+        Self::with_gate(platform, limits, Gate::new())
+    }
+
+    /// Shares `gate` with the cleanup manager so scans and cleanups exclude
+    /// each other.
+    pub fn with_gate(platform: P, limits: Limits, gate: Arc<Gate>) -> Self {
         Self {
             platform: Arc::new(platform),
             limits,
             slot: Mutex::new(None),
             sequence: AtomicU64::new(0),
+            gate,
         }
     }
 
@@ -109,6 +121,12 @@ impl<P: ScanPlatform> ScanManager<P> {
         {
             return Err(ScanError::AlreadyRunning);
         }
+        // Held by the worker until the session ends (dropped on return or unwind).
+        let token = match self.gate.begin(Activity::Scan) {
+            Ok(token) => token,
+            Err(Activity::Scan) => return Err(ScanError::AlreadyRunning),
+            Err(Activity::Cleanup) => return Err(ScanError::CleanupRunning),
+        };
 
         let (id, tag) = self.new_ids();
         let session = Arc::new(Session::new(id, tag, categories, self.limits));
@@ -121,6 +139,7 @@ impl<P: ScanPlatform> ScanManager<P> {
         let spawned = thread::Builder::new()
             .name("woden-scan".to_owned())
             .spawn(move || {
+                let _token = token;
                 // With `panic = "unwind"` (dev and test builds) a panic would
                 // otherwise leave the session active forever and block new
                 // scans. Release builds abort on panic, ending the process.
@@ -163,6 +182,30 @@ impl<P: ScanPlatform> ScanManager<P> {
             }
         }
         Ok(session.status())
+    }
+
+    /// Id of the session in the slot, finished or not.
+    pub fn current_session(&self) -> Option<String> {
+        lock(&self.slot).as_ref().map(|session| session.id.clone())
+    }
+
+    /// Copies of the entries `ids` name in a finished session, in order;
+    /// `None` for ids that are unknown, malformed or from another session.
+    /// Nothing the frontend sends besides the ids is used.
+    pub fn resolve(
+        &self,
+        session_id: &str,
+        ids: &[String],
+    ) -> Result<Vec<Option<Found>>, ScanError> {
+        let session = self.find(session_id)?;
+        let inner = lock(&session.inner);
+        if inner.state.is_active() {
+            return Err(ScanError::InProgress);
+        }
+        Ok(ids
+            .iter()
+            .map(|id| inner.store.lookup(id).cloned())
+            .collect())
     }
 
     pub fn summary(&self, session_id: &str) -> Result<ScanSummary, ScanError> {

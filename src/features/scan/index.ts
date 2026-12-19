@@ -1,4 +1,8 @@
-export { CandidateList, CANDIDATE_PAGE_SIZE } from "./CandidateList";
+export {
+  CandidateList,
+  CANDIDATE_PAGE_SIZE,
+  type CandidateSelectionControls,
+} from "./CandidateList";
 export { CategoryPicker } from "./CategoryPicker";
 export { CategoryReports } from "./CategoryReports";
 export { outcomeOf, type ScanOutcome as ScanOutcomeKind } from "./describe";

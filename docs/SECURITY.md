@@ -141,6 +141,18 @@ El motor de análisis (`feat/scan-engine`) aplica estos controles en modo lectur
 - La clasificación usa nombre, ubicación, atributos y metadatos, nunca el contenido: un archivo sensible renombrado puede superar las reglas. "Elegible" no es una autorización destructiva; la eliminación requerirá políticas adicionales y una revalidación independiente.
 - Una raíz autorizada se abre con sus antecesores tomados sin compartir borrado y vinculados entre sí por ruta final real, no por comparación textual ni por pertenecer al mismo volumen. Los atributos de cada subcarpeta se revalidan desde su handle antes de recorrerla. Detalle y excepciones en [SCAN.md](SCAN.md#raíces-autorizadas-cómo-se-abren).
 
+### Limpieza
+
+El motor de limpieza (`feat/temp-cleaner`) documenta su política, planes, ejecución, registro y garantías en [CLEANUP.md](CLEANUP.md). Políticas que no se negocian:
+
+- **La eliminación real está deshabilitada en producción.** Solo existe la simulación. El permiso destructivo (`DestructivePermit`) solo se puede construir en builds de test y únicamente para una raíz de fixture; no hay flag, variable de entorno ni argumento IPC que lo cree.
+- La autorización destructiva es una política propia, más estricta que la elegibilidad del análisis y aplicada de nuevo sobre los hechos frescos de cada handle. Ante la duda, se bloquea.
+- Planes inmutables, de un solo uso, con expiración de 10 minutos, ligados a la sesión de análisis actual y confirmados con el `planId` y su código.
+- Cada archivo se reabre componente por componente relativo al handle del padre (`NtCreateFile` + `RootDirectory`), sin seguir reparse points, y se elimina marcando **ese mismo handle**, abierto sin compartir (`FileDispositionInfoEx`, semántica clásica con `FORCE_IMAGE_SECTION_CHECK`: una imagen mapeada nunca se borra). Tras marcar se relee por el mismo handle y cualquier cambio retira la marca. Nunca se elimina por ruta ni se borran directorios.
+- El modo exclusivo no impide cambios de atributos, fechas o vínculos físicos mediante handles de solo atributos: la ventana residual está demostrada y documentada en [CLEANUP.md](CLEANUP.md#metadatos-concurrentes-n-01) y debe aceptarse explícitamente antes de habilitar producción.
+- La cancelación aceptada nunca termina como completada; una operación se considera iniciada cuando su `intent` es durable y no se revierte.
+- Un registro durable se escribe antes de cualquier operación; al leerlo se valida tipado y semánticamente. Solo un registro completo y coherente cuenta como terminado; un resultado desconocido queda explícito y nunca se reintenta solo.
+
 ## Tauri
 
 - Capabilities por ventana con la lista mínima de permisos. Revisar cada permiso agregado en code review.

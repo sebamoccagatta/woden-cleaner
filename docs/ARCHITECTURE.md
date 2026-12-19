@@ -119,13 +119,16 @@ Reglas:
 - Las respuestas pueden incluir rutas **para mostrar**, pero el frontend no puede devolverlas como entrada de una operación.
 - Los errores se serializan como un tipo estable con código y mensaje, sin filtrar información sensible.
 
-Ejemplo de flujo IPC (orientativo):
+Flujo IPC de limpieza (implementado; detalle en [CLEANUP.md](CLEANUP.md)):
 
 ```text
-scan_category(category)              -> ScanResult { scan_id, candidates: [Candidate] }
-create_cleanup_plan(candidate_ids)   -> CleanupPlan { plan_id, items, estimated_bytes, warnings }
-execute_cleanup_plan(plan_id)        -> ExecutionReport { freed_bytes, deleted, skipped, failed }
+get_scan_candidates(...)                        -> CandidatePage { items: [Candidate { id, cleanup }] }
+create_cleanup_plan(sessionId, candidateIds)    -> PlanPreview { planId, confirmation, items, rejected, totals }
+simulate_cleanup(planId, confirmation)          -> ExecutionStatus { state, processed, report? }
+get_cleanup_execution(planId)                   -> ExecutionStatus
 ```
+
+No existe un comando de ejecución real: se agregará solo tras la auditoría y la autorización descritas en [CLEANUP.md](CLEANUP.md#condiciones-para-habilitar-la-ejecución-en-producción).
 
 ## Flujo de limpieza
 
@@ -226,6 +229,11 @@ Nunca se ejecutan pruebas destructivas sobre rutas reales del usuario. Los tests
 - **Comandos IPC:** `start_scan(categories)`, `get_scan_status()`, `cancel_scan(sessionId)`, `get_scan_summary(sessionId)` y `get_scan_candidates(sessionId, category, search, eligibility, sort, order, offset, limit)`. Solo reciben códigos de categoría conocidos, ids de sesión opacos y valores acotados (texto de búsqueda de hasta 200 caracteres, enums, paginación de 1 a 100); nunca rutas. Los modelos están en `src-tauri/src/scanner/models.rs` y se reflejan en `src/shared/ipc/scan.ts`.
 - **Backend:** `safety/` (validación de rutas, atributos, raíces protegidas y protección por tipo) y `scanner/` (categorías, recorrido, almacén con deduplicación por identidad y consultas, sesiones con cancelación cooperativa) son independientes de Tauri y se testean con una plataforma en memoria con fallas inyectables. `platform/windows/scan.rs` implementa el puerto `ScanPlatform` con handles de solo lectura; sus tests crean árboles reales en directorios temporales (junctions, hard links, sustituciones).
 - **Riesgo y elegibilidad separados:** cada entrada tiene riesgo (bajo, medio, alto) y elegibilidad (elegible, requiere revisión, protegido, no verificable) con motivo. Solo lo elegible suma al espacio potencialmente recuperable.
-- **Frontend:** `features/scan` (proveedor compartido, progreso, resultados con búsqueda, filtro, orden y paginación resueltos por el backend) y `features/cleanup` (revisión; el botón de limpiar sigue deshabilitado).
+- **Frontend:** `features/scan` (proveedor compartido, progreso, resultados con búsqueda, filtro, orden y paginación resueltos por el backend) y `features/cleanup` (revisión).
 
-Todavía no existe limpieza: `planner` y `executor` se crean en ramas siguientes.
+`feat/temp-cleaner` agrega el motor de limpieza; sus reglas están en [CLEANUP.md](CLEANUP.md):
+
+- **Backend:** `cleanup/` reúne lo que este documento llamaba `planner` y `executor`: `policy` (autorización destructiva), `plan` (planes inmutables), `manager` (registro de planes, consumo atómico, ejecuciones), `executor` (revalidación por archivo y única llamada destructiva), `journal` (registro durable) y `port` (`CleanupPlatform`). `activity` comparte el cerrojo que excluye análisis y limpieza. `platform/windows/cleanup.rs` implementa el puerto con aperturas relativas (`NtCreateFile`) y eliminación por el mismo handle.
+- **Comandos IPC:** `create_cleanup_plan`, `get_cleanup_plan`, `invalidate_cleanup_plan`, `simulate_cleanup`, `get_cleanup_execution` y `cancel_cleanup`. Solo ids opacos y el código de confirmación; ningún comando elimina.
+- **Frontend:** selección por id que sobrevive a paginación, búsqueda y filtros, resumen de selección, vista previa del plan con excluidos y advertencia irreversible, estados vencido y desactualizado, y resultados de la simulación. Selección y flujo viven en `CleanupProvider`, sobre la vista de sección (como `ScanProvider`): navegar no oculta una simulación en curso. La eliminación real se muestra deshabilitada.
+- **Producción solo simula.** La eliminación real existe únicamente en tests, dentro de fixtures creados por los propios tests.

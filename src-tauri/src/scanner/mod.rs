@@ -18,16 +18,20 @@ mod store;
 mod walker;
 
 #[cfg(test)]
-mod fake;
+pub mod fake;
 #[cfg(test)]
 mod tests;
 
-pub use categories::CategoryId;
+pub use categories::{CategoryId, RootLocation};
 #[cfg(test)]
-pub use models::Eligibility;
-pub use models::{CandidatePage, CandidateQuery, ScanStatus, ScanSummary};
+pub use models::RiskLevel;
+pub use models::{
+    CandidatePage, CandidateQuery, DetectionReason, Eligibility, ScanStatus, ScanSummary,
+    safe_bytes,
+};
 pub use port::{
     DirEntry, FileDetails, FileIdentity, FileTimes, FsError, KnownBase, OpenedDir, OpenedRoot,
     ScanPlatform,
 };
 pub use session::{Limits, ScanError, ScanManager};
+pub use store::Found;

@@ -280,6 +280,9 @@ pub struct Candidate {
     /// `null` only for plain `Eligible` entries.
     pub eligibility_reason: Option<EligibilityReason>,
     pub hard_links: Option<u32>,
+    /// Decided by the destructive policy in the backend; the frontend only
+    /// displays it and never sends it back.
+    pub cleanup: crate::cleanup::Authorization,
 }
 
 /// Entries and space of a category or of the whole session, by eligibility.
@@ -623,9 +626,15 @@ mod tests {
             eligibility: Eligibility::NeedsReview,
             eligibility_reason: Some(EligibilityReason::HardLinked),
             hard_links: Some(2),
+            cleanup: crate::cleanup::Authorization {
+                authorizable: false,
+                rule: None,
+                blocked: None,
+            },
         };
         let json = serde_json::to_value(&candidate).expect("serializes");
         assert_eq!(json["category"], "user-temp");
+        assert_eq!(json["cleanup"]["authorizable"], false);
         assert_eq!(json["eligibility"], "needsReview");
         assert_eq!(json["eligibilityReason"], "hardLinked");
         assert_eq!(json["reason"], "staleTemporaryFile");

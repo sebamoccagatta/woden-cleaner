@@ -13,9 +13,10 @@
 //! it was listed, so the stack is bounded by that limit, not by the tree.
 
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use super::categories::{CategoryId, NameVerdict, RootSpec, Rule};
+use super::categories::{CategoryId, NameVerdict, RootLocation, RootSpec, Rule};
 use super::models::{CategoryReport, Eligibility, EligibilityReason, RootStatus, SkipReason};
 use super::port::{DirEntry, FileIdentity, FileTimes, FsError, ScanPlatform};
 use super::store::{Found, Offer};
@@ -104,6 +105,7 @@ pub fn scan_root<P: ScanPlatform>(
 
     let rule = &task.spec.rule;
     let category = task.category;
+    let root: Arc<str> = Arc::from(opened.canonical.as_str());
     let mut partial = false;
     let mut stack: Vec<Pending> = Vec::new();
     let mut current = Some((
@@ -143,14 +145,22 @@ pub fn scan_root<P: ScanPlatform>(
 
             report.files_examined += 1;
             Progress::bump(&ctx.progress.files, 1);
-            let found =
-                match evaluate_file(platform, category, rule, &dir_path, volume, &entry, ctx) {
-                    Ok(found) => found,
-                    Err(reason) => {
-                        report.skipped.bump(reason);
-                        return ControlFlow::Continue(());
-                    }
-                };
+            let place = Place {
+                category,
+                rule,
+                location: task.spec.location,
+                root: &root,
+                dir_path: &dir_path,
+                volume,
+                depth,
+            };
+            let found = match evaluate_file(platform, &place, &entry, ctx) {
+                Ok(found) => found,
+                Err(reason) => {
+                    report.skipped.bump(reason);
+                    return ControlFlow::Continue(());
+                }
+            };
             let (eligibility, logical, reclaimable) = (
                 found.eligibility,
                 found.logical_bytes,
@@ -285,6 +295,20 @@ fn child_directory(
     })
 }
 
+/// Where a listed file lives: what `evaluate_file` needs besides the entry.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    category: CategoryId,
+    rule: &'a Rule,
+    location: RootLocation,
+    /// Canonical path of the authorized root the walk started from.
+    root: &'a Arc<str>,
+    dir_path: &'a str,
+    volume: u64,
+    /// Levels below the root of the directory holding the file (0 = root).
+    depth: u8,
+}
+
 /// Applies every read-only check to a file and settles its eligibility.
 ///
 /// Order matters: the cheap checks on the listing run first (name, attributes,
@@ -295,13 +319,17 @@ fn child_directory(
 /// that vanished or changed are skipped: they are no longer what was listed.
 fn evaluate_file<P: ScanPlatform>(
     platform: &P,
-    category: CategoryId,
-    rule: &Rule,
-    dir_path: &str,
-    volume: u64,
+    place: &Place<'_>,
     entry: &DirEntry,
     ctx: &Context<'_>,
 ) -> Result<Found, SkipReason> {
+    let Place {
+        category,
+        rule,
+        dir_path,
+        volume,
+        ..
+    } = *place;
     let name = entry
         .name
         .as_deref()
@@ -334,7 +362,11 @@ fn evaluate_file<P: ScanPlatform>(
         logical_bytes: logical,
         allocated_bytes: None,
         links: None,
-        written: entry.times.written,
+        times: entry.times,
+        attributes: None,
+        location: place.location,
+        root: Arc::clone(place.root),
+        depth: place.depth,
         age_days: listed_newest.map(|newest| age_in_days(ctx.now, newest)),
         reason: rule.reason,
         risk: rule.risk_for(verdict),
@@ -380,6 +412,8 @@ fn evaluate_file<P: ScanPlatform>(
     }
     found.links = Some(details.links);
     found.allocated_bytes = details.allocated_size;
+    found.times = details.times;
+    found.attributes = Some(details.attributes);
 
     // The handle is authoritative: recheck the age with its timestamps.
     let Some(newest) = check_age(details.times, rule, ctx.now)? else {
