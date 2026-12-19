@@ -5,6 +5,10 @@ import { formatTime } from "../../shared/format/numbers";
 import { messages } from "../../shared/i18n";
 import type { ScanCategoryId, ScanSummary } from "../../shared/ipc/scan";
 import { CandidateList, CategoryReports, ScanOutcome, ScanProgress, useScan } from "../scan";
+import { useCleanup } from "./CleanupProvider";
+import { flowErrorText } from "./describe";
+import { PlanPanel } from "./PlanPanel";
+import { SelectionSummary } from "./SelectionSummary";
 
 /** First category with something to review, so the list opens on real results. */
 function defaultCategory(summary: ScanSummary): ScanCategoryId | null {
@@ -43,6 +47,10 @@ function Results({ summary }: { summary: ScanSummary }) {
   const [chosen, setChosen] = useState<ScanCategoryId | null>(null);
   const available = summary.categories.map((report) => report.category);
   const selected = chosen && available.includes(chosen) ? chosen : defaultCategory(summary);
+  // Both are keyed by the session (a new scan drops the selection and the
+  // plan) and kept above the section, so navigating away hides nothing.
+  const { selection, flow } = useCleanup();
+  const locked = flow.step === "simulating" || flow.step === "simulated";
 
   return (
     <div className="flex flex-col gap-6">
@@ -61,6 +69,19 @@ function Results({ summary }: { summary: ScanSummary }) {
         </div>
       </section>
 
+      <SelectionSummary
+        selection={selection}
+        busy={flow.busy}
+        locked={locked}
+        onPrepare={flow.create}
+      />
+      {flow.error ? (
+        <p role="alert" className="text-sm text-ember">
+          {flowErrorText(flow.error.action, flow.error.error)}
+        </p>
+      ) : null}
+      <PlanPanel flow={flow} />
+
       <CategoryReports reports={summary.categories} selected={selected} onSelect={setChosen} />
 
       {selected ? (
@@ -69,6 +90,7 @@ function Results({ summary }: { summary: ScanSummary }) {
           sessionId={summary.sessionId}
           category={selected}
           report={summary.categories.find((report) => report.category === selected)}
+          selection={locked ? { ...selection, full: true } : selection}
         />
       ) : null}
 
@@ -77,7 +99,10 @@ function Results({ summary }: { summary: ScanSummary }) {
   );
 }
 
-/** Limpieza: review-only view of the latest scan. Cleaning is not implemented yet. */
+/**
+ * Limpieza: review of the latest scan, selection by candidate id, plan preview
+ * and simulation. Real deletion is disabled: the header button never enables.
+ */
 export function CleanupPage() {
   const copy = messages.sections.cleanup;
   const t = messages.cleanupPage;

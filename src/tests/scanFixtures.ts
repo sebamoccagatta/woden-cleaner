@@ -115,6 +115,7 @@ export function makeCandidate(index: number, overrides: Partial<Candidate> = {})
     eligibility: "eligible",
     eligibilityReason: null,
     hardLinks: 1,
+    cleanup: { authorizable: true, rule: "userTempFile", blocked: null },
     ...overrides,
   };
 }

@@ -1,3 +1,4 @@
+import type { ExecutionStatus, PlanPreview } from "./cleanup";
 import type {
   CandidatePage,
   CandidateSort,
@@ -52,6 +53,27 @@ export interface CommandMap {
     };
     result: CandidatePage;
   };
+  /**
+   * Builds an immutable plan from candidate ids of a finished session. Rust
+   * resolves and authorizes every id; unknown or blocked ids are reported.
+   */
+  create_cleanup_plan: {
+    args: { sessionId: string; candidateIds: string[] };
+    result: PlanPreview;
+  };
+  get_cleanup_plan: { args: { planId: string }; result: PlanPreview };
+  invalidate_cleanup_plan: { args: { planId: string }; result: null };
+  /**
+   * Consumes the plan (single use) and revalidates every file without
+   * deleting anything. There is no command for real deletion.
+   */
+  simulate_cleanup: {
+    args: { planId: string; confirmation: string };
+    result: ExecutionStatus;
+  };
+  get_cleanup_execution: { args: { planId: string }; result: ExecutionStatus };
+  /** Cooperative; nothing already handled is rolled back. */
+  cancel_cleanup: { args: { planId: string }; result: ExecutionStatus };
 }
 
 export type CommandName = keyof CommandMap & string;

@@ -87,7 +87,7 @@ El riesgo describe qué tan delicado es el tipo de archivo; es independiente de 
 
 ## Elegibilidad
 
-Estado de cada entrada frente a una **futura** limpieza (no hay selección ni planes todavía):
+Estado de cada entrada según los controles de solo lectura. La autorización para limpiar es otra decisión, más estricta, que toma el motor de limpieza ([CLEANUP.md](CLEANUP.md#política-de-autorización-destructiva)):
 
 | Estado            | Cuándo                                                                                                                                      | Motivo informado                                                                                      |
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
@@ -98,7 +98,7 @@ Estado de cada entrada frente a una **futura** limpieza (no hay selección ni pl
 
 Lo que desapareció o cambió durante el análisis no se lista: se cuenta como omitido, porque ya no es lo que se listó.
 
-**Alcance de la clasificación.** La elegibilidad se decide con **nombre, ubicación, atributos y metadatos** (identidad, fechas, vínculos, espacio asignado). El contenido **no se inspecciona**: un archivo sensible renombrado con una extensión temporal conocida (por ejemplo una base de datos exportada como `clientes.tmp`) supera las reglas y puede quedar **Elegible**; sin extensión reconocida queda en "Requiere revisión". Por eso **Elegible no es una autorización destructiva**: indica que el archivo pasó los controles de solo lectura en el momento del análisis. Una futura eliminación requerirá políticas adicionales (selección y confirmación explícitas, plan revisado) y una revalidación independiente justo antes de actuar.
+**Alcance de la clasificación.** La elegibilidad se decide con **nombre, ubicación, atributos y metadatos** (identidad, fechas, vínculos, espacio asignado). El contenido **no se inspecciona**: un archivo sensible renombrado con una extensión temporal conocida (por ejemplo una base de datos exportada como `clientes.tmp`) supera las reglas y puede quedar **Elegible**; sin extensión reconocida queda en "Requiere revisión". Por eso **Elegible no es una autorización destructiva**: indica que el archivo pasó los controles de solo lectura en el momento del análisis. La limpieza aplica su propia política (selección y confirmación explícitas, plan revisado, reglas más estrictas) y una revalidación independiente justo antes de actuar ([CLEANUP.md](CLEANUP.md)).
 
 ## Estimación de espacio recuperable
 
@@ -134,7 +134,7 @@ Búsqueda, filtro por elegibilidad y orden (tamaño, antigüedad, riesgo; ascend
 
 ## Limitaciones conocidas
 
-- **Revalidación obligatoria:** la verificación del análisis es una foto. Una limpieza futura debe reabrir por handle, comparar identidad, revisar la cadena de padres y operar sobre el mismo handle (ver [SECURITY.md](SECURITY.md#reparse-points-y-toctou)).
+- **Revalidación obligatoria:** la verificación del análisis es una foto. La limpieza reabre por handle, compara identidad, revisa la cadena de padres y opera sobre el mismo handle (ver [CLEANUP.md](CLEANUP.md#confirmación-y-ejecución)).
 - **Protección por nombre:** se basa en nombres y extensiones conocidos. Un archivo sensible sin extensión reconocida no se detecta como protegido y queda en "Requiere revisión". Uno **renombrado** con una extensión temporal conocida (`.tmp`, `.log`…) puede quedar **Elegible**: ver [Alcance de la clasificación](#elegibilidad).
 - **Sin lectura de contenido:** por diseño no se inspeccionan firmas ni contenido; la clasificación nunca abre el archivo para leer datos.
 - **Protegidos no abiertos:** su identidad proviene del listado y su espacio en disco y vínculos no se conocen (se muestran como desconocidos).

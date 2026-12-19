@@ -7,7 +7,7 @@
 //! newer than the threshold. Last access time is ignored on purpose: Windows may
 //! not update it, and indexers or antivirus can touch it without real use.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::models::{DetectionReason, RiskLevel};
 use super::port::KnownBase;
@@ -16,7 +16,7 @@ use crate::safety::{ProtectionReason, protection_for};
 /// 100 ns ticks per day.
 const DAY: i64 = 864_000_000_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CategoryId {
     UserTemp,
@@ -77,6 +77,17 @@ pub enum RootLocation {
     UserReportQueue,
     SystemReportArchive,
     SystemReportQueue,
+}
+
+impl RootLocation {
+    /// The root specification this location names. Every location belongs to
+    /// exactly one category, so the lookup always succeeds for known values.
+    pub fn spec(self) -> Option<&'static RootSpec> {
+        CategoryId::ALL
+            .into_iter()
+            .flat_map(|category| category.roots().iter())
+            .find(|spec| spec.location == self)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -55,15 +55,15 @@ const LISTING_WORDS: usize = 8 * 1024;
 const MAX_FINAL_PATH: usize = 32_768;
 const VERBATIM: &str = r"\\?\";
 const VERBATIM_UNC: &str = r"\\?\UNC\";
-const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+pub(super) const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 /// Listing and attribute rights only; never data, write or delete access.
-const DIRECTORY_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+pub(super) const DIRECTORY_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
 /// Real file system, read-only.
 pub struct WindowsScanPlatform;
 
 /// Closes the wrapped handle when dropped.
-pub struct Handle(HANDLE);
+pub struct Handle(pub(super) HANDLE);
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -137,7 +137,7 @@ impl DirHandle {
     }
 }
 
-fn now_filetime() -> i64 {
+pub(super) fn now_filetime() -> i64 {
     let ticks = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| {
@@ -146,7 +146,7 @@ fn now_filetime() -> i64 {
     UNIX_EPOCH_FILETIME.saturating_add(ticks)
 }
 
-fn map_error(code: u32) -> FsError {
+pub(super) fn map_error(code: u32) -> FsError {
     match code {
         ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_DELETE_PENDING => FsError::NotFound,
         ERROR_ACCESS_DENIED => FsError::AccessDenied,
@@ -163,7 +163,7 @@ fn map_error(code: u32) -> FsError {
     }
 }
 
-fn last_fs_error() -> FsError {
+pub(super) fn last_fs_error() -> FsError {
     map_error(last_error().unwrap_or(0))
 }
 
@@ -174,7 +174,12 @@ fn open(path: &str, access: u32, flags: u32) -> Result<Handle, FsError> {
     open_shared(path, access, flags, SHARE_ALL)
 }
 
-fn open_shared(path: &str, access: u32, flags: u32, share: u32) -> Result<Handle, FsError> {
+pub(super) fn open_shared(
+    path: &str,
+    access: u32,
+    flags: u32,
+    share: u32,
+) -> Result<Handle, FsError> {
     let wide = to_wide(&format!("{VERBATIM}{path}"));
     // SAFETY: `wide` is NUL-terminated and outlives the call; the access mask only
     // contains read-attribute/list rights; security attributes and template are null.
@@ -205,7 +210,7 @@ fn open_directory(path: &str) -> Result<(Handle, u32), FsError> {
 }
 
 /// Attributes of an open directory; reparse points and non-directories fail.
-fn directory_attributes(handle: &Handle) -> Result<u32, FsError> {
+pub(super) fn directory_attributes(handle: &Handle) -> Result<u32, FsError> {
     let basic: FILE_BASIC_INFO = query(handle)?;
     if basic.FileAttributes & attr::REPARSE_POINT != 0 {
         return Err(FsError::ReparsePoint);
@@ -218,7 +223,7 @@ fn directory_attributes(handle: &Handle) -> Result<u32, FsError> {
 
 /// Applies the root-component policy (`classify_root_component`) to an open
 /// component of a root path.
-fn check_root_component(handle: &Handle) -> Result<(), FsError> {
+pub(super) fn check_root_component(handle: &Handle) -> Result<(), FsError> {
     let attributes = directory_attributes(handle)?;
     match classify_root_component(attributes, 0) {
         AttributeVerdict::Allowed => Ok(()),
@@ -229,7 +234,7 @@ fn check_root_component(handle: &Handle) -> Result<(), FsError> {
 }
 
 /// Marker for the `FILE_*_INFO` structures paired with their information class.
-trait FileInfo: Default {
+pub(super) trait FileInfo: Default {
     const CLASS: FILE_INFO_BY_HANDLE_CLASS;
 }
 impl FileInfo for FILE_BASIC_INFO {
@@ -247,7 +252,7 @@ impl FileInfo for FILE_COMPRESSION_INFO {
 
 /// Reads one metadata structure through the handle; `FileInfo` pairs the
 /// structure with its information class at compile time.
-fn query<T: FileInfo>(handle: &Handle) -> Result<T, FsError> {
+pub(super) fn query<T: FileInfo>(handle: &Handle) -> Result<T, FsError> {
     let mut value = T::default();
     // SAFETY: `handle` is valid; `value` is a writable `T` of the stated size, and
     // `T::CLASS` is the information class whose output structure is `T`.
@@ -265,7 +270,7 @@ fn query<T: FileInfo>(handle: &Handle) -> Result<T, FsError> {
     Ok(value)
 }
 
-fn identity(handle: &Handle) -> Result<FileIdentity, FsError> {
+pub(super) fn identity(handle: &Handle) -> Result<FileIdentity, FsError> {
     let info: FILE_ID_INFO = query(handle)?;
     Ok(FileIdentity {
         volume_serial: info.VolumeSerialNumber,
@@ -275,7 +280,7 @@ fn identity(handle: &Handle) -> Result<FileIdentity, FsError> {
 
 /// Normalized DOS path of the object behind the handle, without the verbatim
 /// prefix. Paths on network shares are rejected.
-fn final_path(handle: &Handle) -> Result<String, FsError> {
+pub(super) fn final_path(handle: &Handle) -> Result<String, FsError> {
     let mut buffer = vec![0u16; 512];
     loop {
         // SAFETY: `handle` is valid and `buffer` is writable for the stated length.
@@ -507,4 +512,4 @@ fn inspect_file(path: &str, expected: FileIdentity) -> Result<FileDetails, FsErr
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

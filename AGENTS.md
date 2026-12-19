@@ -12,6 +12,7 @@ Documentos de referencia (leer el que aplique, no duplicarlos acá):
 - [docs/SECURITY.md](docs/SECURITY.md): políticas obligatorias, modelo de amenazas, criterios de aceptación.
 - [docs/ROADMAP.md](docs/ROADMAP.md): ramas y fases.
 - [docs/SCAN.md](docs/SCAN.md): reglas del motor de análisis (categorías, protección, elegibilidad, límites).
+- [docs/CLEANUP.md](docs/CLEANUP.md): motor de limpieza (autorización destructiva, planes, ejecución por handle, registro, condiciones para habilitar la eliminación real).
 
 ## Reglas no negociables
 

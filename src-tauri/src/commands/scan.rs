@@ -2,19 +2,27 @@
 //! and bounded pagination numbers: never paths, patterns or commands. All
 //! validation happens here or in `ScanManager`, before anything is read.
 
+use std::sync::Arc;
+
 use tauri::State;
 
 use super::CommandError;
+use crate::activity::Gate;
 use crate::platform::windows::WindowsScanPlatform;
 use crate::scanner::{
     CandidatePage, CandidateQuery, CategoryId, Limits, ScanError, ScanManager, ScanStatus,
     ScanSummary,
 };
 
-pub type Manager = ScanManager<WindowsScanPlatform>;
+/// Shared with the cleanup manager, which resolves candidate ids through it.
+pub type Manager = Arc<ScanManager<WindowsScanPlatform>>;
 
-pub fn new_manager() -> Manager {
-    ScanManager::new(WindowsScanPlatform, Limits::default())
+pub fn new_manager(gate: Arc<Gate>) -> Manager {
+    Arc::new(ScanManager::with_gate(
+        WindowsScanPlatform,
+        Limits::default(),
+        gate,
+    ))
 }
 
 impl From<ScanError> for CommandError {
@@ -29,6 +37,10 @@ impl From<ScanError> for CommandError {
             ScanError::InProgress => (
                 "scanInProgress",
                 "Los resultados estarán disponibles cuando termine el análisis.",
+            ),
+            ScanError::CleanupRunning => (
+                "cleanupRunning",
+                "Hay una limpieza en curso: el análisis podrá iniciarse cuando termine.",
             ),
             ScanError::Internal => return CommandError::internal(),
         };
@@ -208,6 +220,7 @@ mod tests {
             (ScanError::StaleSession, "staleSession"),
             (ScanError::InvalidArgument, "invalidArgument"),
             (ScanError::InProgress, "scanInProgress"),
+            (ScanError::CleanupRunning, "cleanupRunning"),
             (ScanError::Internal, "internal"),
         ];
         for (error, code) in cases {

@@ -6,6 +6,8 @@
  * candidates are addressed by opaque ids valid within their session.
  */
 
+import type { CleanupAuthorization } from "./cleanup";
+
 export const SCAN_CATEGORY_IDS = [
   "user-temp",
   "windows-temp",
@@ -200,6 +202,8 @@ export interface Candidate {
   eligibilityReason: EligibilityReason | null;
   /** `null` when the file was not opened (protected entries). */
   hardLinks: number | null;
+  /** Whether it may enter a cleanup plan, decided by the backend. */
+  cleanup: CleanupAuthorization;
 }
 
 export interface CandidatePage {

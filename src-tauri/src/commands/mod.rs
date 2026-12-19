@@ -1,6 +1,7 @@
 //! Thin IPC layer: no business logic. Commands take no paths and no
 //! user-supplied data; failures are serialized as a stable `{ code, message }`.
 
+pub mod cleanup;
 pub mod scan;
 pub mod system;
 

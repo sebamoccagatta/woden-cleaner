@@ -6,6 +6,7 @@ import { formatCount, formatDuration } from "../../shared/format/numbers";
 import { messages } from "../../shared/i18n";
 import { makeCandidate, makeReport, makeStatus, makeSummary } from "../../tests/scanFixtures";
 import { CleanupPage } from "../cleanup/CleanupPage";
+import { CleanupProvider } from "../cleanup/CleanupProvider";
 import { CandidateList, CANDIDATE_PAGE_SIZE } from "./CandidateList";
 import type { CandidatePage, CandidateQuery, ScanStatus, ScanSummary } from "../../shared/ipc/scan";
 import { ScanProvider } from "./ScanProvider";
@@ -489,7 +490,9 @@ describe("CleanupPage", () => {
   const renderPage = () =>
     render(
       <ScanProvider>
-        <CleanupPage />
+        <CleanupProvider>
+          <CleanupPage />
+        </CleanupProvider>
       </ScanProvider>,
     );
 

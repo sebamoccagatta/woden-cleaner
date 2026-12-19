@@ -4,14 +4,15 @@
 //! a category before cutting a page.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use super::categories::CategoryId;
+use super::categories::{CategoryId, RootLocation};
 use super::models::{
     Candidate, CandidatePage, CandidateQuery, DetectionReason, Eligibility, EligibilityReason,
     RiskLevel, SortKey, filetime_to_unix_ms, safe_bytes,
 };
-use super::port::FileIdentity;
+use super::port::{FileIdentity, FileTimes};
 
 /// A file the walker decided to report, with its eligibility already settled.
 #[derive(Debug, Clone)]
@@ -25,7 +26,15 @@ pub struct Found {
     pub allocated_bytes: Option<u64>,
     /// `None` when the file was not opened.
     pub links: Option<u32>,
-    pub written: i64,
+    /// From the file's own handle when it was opened, else from the listing.
+    pub times: FileTimes,
+    /// Attributes read through the file's handle; `None` when not opened.
+    pub attributes: Option<u32>,
+    /// Authorized root the file was found under, and its canonical path.
+    pub location: RootLocation,
+    pub root: Arc<str>,
+    /// Levels below the root of the directory holding the file (0 = root).
+    pub depth: u8,
     /// `None` when the timestamps could not be trusted.
     pub age_days: Option<u32>,
     pub reason: DetectionReason,
@@ -69,6 +78,8 @@ pub struct CandidateStore {
     len: usize,
     seen: HashSet<FileIdentity>,
     lists: [Vec<Stored>; CategoryId::ALL.len()],
+    /// Sequence -> (category index, position), rebuilt once the order is final.
+    index: HashMap<u32, (usize, usize)>,
 }
 
 impl CandidateStore {
@@ -79,6 +90,7 @@ impl CandidateStore {
             len: 0,
             seen: HashSet::new(),
             lists: Default::default(),
+            index: HashMap::new(),
         }
     }
 
@@ -110,6 +122,7 @@ impl CandidateStore {
     pub fn clear(&mut self) {
         self.len = 0;
         self.seen = HashSet::new();
+        self.index = HashMap::new();
         for list in &mut self.lists {
             *list = Vec::new();
         }
@@ -119,6 +132,34 @@ impl CandidateStore {
         for list in &mut self.lists {
             list.sort_by_key(|stored| (Reverse(stored.found.logical_bytes), stored.sequence));
         }
+        self.index = self
+            .lists
+            .iter()
+            .enumerate()
+            .flat_map(|(category, list)| {
+                list.iter()
+                    .enumerate()
+                    .map(move |(position, stored)| (stored.sequence, (category, position)))
+            })
+            .collect();
+    }
+
+    /// The entry an opaque candidate id names, if it belongs to this store.
+    /// Ids are `tag + hex sequence`; anything else, or an unknown sequence,
+    /// is `None`. Only valid once the order is final (`sort_for_review`).
+    pub fn lookup(&self, id: &str) -> Option<&Found> {
+        let hex = id.strip_prefix(self.tag.as_str())?;
+        if hex.is_empty() || hex.len() > 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let sequence = u32::from_str_radix(hex, 16).ok()?;
+        let (category, position) = *self.index.get(&sequence)?;
+        let stored = self.lists.get(category)?.get(position)?;
+        (stored.sequence == sequence).then_some(&stored.found)
+    }
+
+    fn id_of(&self, stored: &Stored) -> String {
+        format!("{}{:x}", self.tag, stored.sequence)
     }
 
     /// Entries matching `query` in a category, across every page.
@@ -164,7 +205,7 @@ impl CandidateStore {
     fn to_candidate(&self, session_id: &str, stored: &Stored) -> Candidate {
         let found = &stored.found;
         Candidate {
-            id: format!("{}{:x}", self.tag, stored.sequence),
+            id: self.id_of(stored),
             session_id: session_id.to_owned(),
             category: found.category,
             name: found.name.clone(),
@@ -172,13 +213,14 @@ impl CandidateStore {
             logical_bytes: safe_bytes(found.logical_bytes),
             allocated_bytes: found.allocated_bytes.map(safe_bytes),
             reclaimable_bytes: found.reclaimable_bytes().map(safe_bytes),
-            last_modified: filetime_to_unix_ms(found.written),
+            last_modified: filetime_to_unix_ms(found.times.written),
             age_days: found.age_days,
             reason: found.reason,
             risk: found.risk,
             eligibility: found.eligibility,
             eligibility_reason: found.eligibility_reason,
             hard_links: found.links,
+            cleanup: crate::cleanup::authorization(found),
         }
     }
 }
@@ -230,7 +272,11 @@ pub(crate) mod tests {
             logical_bytes: u64::from(id) * 10,
             allocated_bytes: allocated,
             links: Some(links),
-            written: 0,
+            times: FileTimes::default(),
+            attributes: Some(0x20),
+            location: RootLocation::UserTemp,
+            root: Arc::from(r"C:\Temp"),
+            depth: 0,
             age_days: Some(30),
             reason: DetectionReason::StaleTemporaryFile,
             risk: RiskLevel::Low,

@@ -13,8 +13,6 @@ mod protection;
 pub use attributes::{
     AttributeVerdict, attr, classify_directory, classify_file, classify_root_component,
 };
-#[cfg(test)]
-pub use paths::is_within;
-pub use paths::{is_direct_child, join, same_path, validate_component, validate_root};
+pub use paths::{is_direct_child, is_within, join, same_path, validate_component, validate_root};
 pub use protected::ProtectedRoots;
 pub use protection::{ProtectionReason, protection_for};

@@ -4,8 +4,13 @@
 //!
 //! Only query APIs are used: no process is spawned, nothing is written, and no
 //! administrator rights are needed. Directory enumeration happens only in
-//! `scan`, inside the authorized roots, with read-attribute handles.
+//! `scan`, inside the authorized roots, with read-attribute handles. The
+//! single destructive call (`cleanup`, same-handle deletion) is reachable
+//! only with a `DestructivePermit`, which production builds cannot create.
 
+mod cleanup;
+#[cfg(test)]
+mod fixture;
 mod known_folders;
 mod machine;
 mod registry;
@@ -13,7 +18,11 @@ mod scan;
 mod volumes;
 mod wide;
 
+pub use cleanup::WindowsCleanupPlatform;
 pub use scan::WindowsScanPlatform;
+
+#[cfg(test)]
+pub(crate) use fixture::FixtureDir;
 
 use windows_sys::Win32::Foundation::GetLastError;
 
