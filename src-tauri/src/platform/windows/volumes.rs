@@ -138,7 +138,7 @@ fn read_drive(letter: char, is_system: bool) -> Option<RawDrive> {
     })
 }
 
-fn is_subst(letter: char) -> bool {
+pub(super) fn is_subst(letter: char) -> bool {
     let device = to_wide(&format!("{letter}:"));
     let mut target = [0u16; 520];
     // SAFETY: `device` is NUL-terminated and `target` is writable for the stated length.

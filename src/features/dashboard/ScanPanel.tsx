@@ -1,13 +1,34 @@
 import { useId } from "react";
-import { ScanSearch } from "lucide-react";
+import { ArrowRight, ScanSearch, Square } from "lucide-react";
 import { Button, RuneMark } from "../../shared/components";
 import { messages } from "../../shared/i18n";
+import { CategoryPicker, ScanOutcome, ScanProgress, useScan } from "../scan";
 
-/** Main call to action of the dashboard: the one place the eye lands first. */
-export function ScanPanel() {
+interface ScanPanelProps {
+  /** Opens the Limpieza section to review the results. */
+  onReview?: () => void;
+}
+
+/**
+ * Main call to action of the dashboard. A scan only starts when the user asks
+ * for it: nothing runs on startup.
+ */
+export function ScanPanel({ onReview }: ScanPanelProps) {
   const t = messages.dashboard.scan;
+  const scan = useScan();
   const titleId = useId();
   const helperId = useId();
+  const { status, summary, error, isActive, isStarting, selection } = scan;
+  const cancelling = status?.state === "cancelling";
+  const nothingSelected = selection.length === 0;
+  const errorText =
+    error?.kind === "start"
+      ? messages.scan.errors.start
+      : error?.kind === "cancel"
+        ? messages.scan.errors.cancel
+        : error
+          ? messages.scan.errors.status
+          : null;
 
   return (
     <section
@@ -20,7 +41,7 @@ export function ScanPanel() {
         className="pointer-events-none absolute top-1/2 -right-6 size-[22rem] -translate-y-1/2 text-ice opacity-[0.09]"
       />
 
-      <div className="relative max-w-3xl">
+      <div className="relative max-w-4xl">
         <p className="font-mono text-sm tracking-wider text-ice uppercase">{t.eyebrow}</p>
         <h2
           id={titleId}
@@ -40,21 +61,58 @@ export function ScanPanel() {
           ))}
         </ol>
 
+        <div className="mt-5">
+          {isActive && status ? (
+            <ScanProgress status={status} />
+          ) : (
+            <CategoryPicker selection={selection} onToggle={scan.toggle} disabled={isStarting} />
+          )}
+        </div>
+
         <div className="mt-5 flex flex-wrap items-center gap-x-5 gap-y-3">
-          {/* Disabled until feat/scan-engine lands: no scan runs, automatically or otherwise. */}
-          <Button
-            variant="primary"
-            size="lg"
-            icon={ScanSearch}
-            disabled
-            aria-describedby={helperId}
-          >
-            {t.action}
-          </Button>
+          {isActive ? (
+            <Button
+              variant="secondary"
+              size="lg"
+              icon={Square}
+              disabled={cancelling}
+              onClick={scan.cancel}
+            >
+              {cancelling ? t.cancelling : t.cancel}
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              size="lg"
+              icon={ScanSearch}
+              disabled={isStarting || nothingSelected || status === null}
+              aria-describedby={helperId}
+              onClick={scan.start}
+            >
+              {t.action}
+            </Button>
+          )}
+          {!isActive && summary && onReview ? (
+            <Button variant="ghost" size="lg" icon={ArrowRight} onClick={onReview}>
+              {t.review}
+            </Button>
+          ) : null}
           <p id={helperId} className="text-sm text-mist">
-            {t.actionUnavailable}
+            {nothingSelected && !isActive ? t.noCategory : t.helper}
           </p>
         </div>
+
+        {errorText ? (
+          <p role="alert" className="mt-3 text-sm text-ember">
+            {errorText}
+          </p>
+        ) : null}
+
+        {!isActive && summary ? (
+          <div className="mt-5 border-t border-ridge/60 pt-4">
+            <ScanOutcome summary={summary} />
+          </div>
+        ) : null}
       </div>
     </section>
   );

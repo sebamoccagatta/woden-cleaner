@@ -130,6 +130,17 @@ Las categorías definen **allowlists** (por ejemplo `%TEMP%`), no denylists: lo 
 - Abrir sin compartir escritura/eliminación incompatibles; si el sistema devuelve violación de compartición o acceso denegado, el ítem se omite con motivo.
 - No usar herramientas para cerrar handles ajenos, no programar eliminaciones al reinicio sin consentimiento explícito y separado.
 
+### Análisis de solo lectura
+
+El motor de análisis (`feat/scan-engine`) aplica estos controles en modo lectura y documenta sus reglas en [SCAN.md](SCAN.md): categorías y raíces autorizadas, criterios de antigüedad, protección por tipo, riesgo, elegibilidad, estimación de espacio, límites y limitaciones. Políticas que no se negocian:
+
+- Estar en una carpeta temporal y ser antiguo **no alcanza**: discos virtuales, bases de datos no reconocidas por la categoría, credenciales, certificados y claves, configuración sensible, ejecutables, bibliotecas, módulos nativos e instaladores quedan **protegidos** en cualquier raíz genérica, revisando todos los segmentos de extensión y sin distinguir mayúsculas.
+- Solo una categoría puede exceptuar una familia, y solo la que su propio patrón justifica (hoy: `thumbcache_*.db` en la carpeta del Explorador).
+- Protegidos y no verificables nunca suman al espacio potencialmente recuperable; lo que requiere revisión se estima aparte.
+- Validar en el análisis no habilita una eliminación: la limpieza futura revalida cada ítem por handle.
+- La clasificación usa nombre, ubicación, atributos y metadatos, nunca el contenido: un archivo sensible renombrado puede superar las reglas. "Elegible" no es una autorización destructiva; la eliminación requerirá políticas adicionales y una revalidación independiente.
+- Una raíz autorizada se abre con sus antecesores tomados sin compartir borrado y vinculados entre sí por ruta final real, no por comparación textual ni por pertenecer al mismo volumen. Los atributos de cada subcarpeta se revalidan desde su handle antes de recorrerla. Detalle y excepciones en [SCAN.md](SCAN.md#raíces-autorizadas-cómo-se-abren).
+
 ## Tauri
 
 - Capabilities por ventana con la lista mínima de permisos. Revisar cada permiso agregado en code review.

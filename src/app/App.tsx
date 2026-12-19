@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { CleanupPage } from "../features/cleanup/CleanupPage";
 import { DashboardPage } from "../features/dashboard/DashboardPage";
+import { ScanProvider } from "../features/scan";
 import { StoragePage } from "../features/storage/StoragePage";
 import { SystemOverviewProvider } from "../features/system-overview";
 import { PAGE_TITLE_ID } from "../shared/components";
@@ -10,8 +12,9 @@ import { SectionPlaceholder } from "./SectionPlaceholder";
 
 const MAIN_ID = "main-content";
 
-function SectionView({ id }: { id: SectionId }) {
-  if (id === "home") return <DashboardPage />;
+function SectionView({ id, onNavigate }: { id: SectionId; onNavigate: (id: SectionId) => void }) {
+  if (id === "home") return <DashboardPage onReview={() => onNavigate("cleanup")} />;
+  if (id === "cleanup") return <CleanupPage />;
   if (id === "storage") return <StoragePage />;
   return <SectionPlaceholder id={id} />;
 }
@@ -34,34 +37,36 @@ export function App() {
     setActiveSection(id);
   };
 
-  // The provider sits above the keyed section wrapper so one read is shared
-  // across sections instead of being repeated on every navigation.
+  // The providers sit above the keyed section wrapper so one read (and one
+  // scan session) is shared across sections instead of being reset on navigation.
   return (
     <SystemOverviewProvider>
-      <div className="flex h-full min-w-0 bg-fjord text-snow">
-        <a
-          href={`#${MAIN_ID}`}
-          className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-md focus:bg-ice focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-fjord"
-        >
-          {messages.app.skipToContent}
-        </a>
-
-        <Sidebar activeSection={activeSection} onSelect={selectSection} />
-
-        <main
-          id={MAIN_ID}
-          ref={mainRef}
-          tabIndex={-1}
-          className="@container min-w-0 flex-1 overflow-x-hidden overflow-y-auto focus:outline-none"
-        >
-          <div
-            key={activeSection}
-            className="mx-auto w-full max-w-[1800px] animate-enter px-6 py-6 lg:px-10 lg:py-7 2xl:px-14"
+      <ScanProvider>
+        <div className="flex h-full min-w-0 bg-fjord text-snow">
+          <a
+            href={`#${MAIN_ID}`}
+            className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-md focus:bg-ice focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-fjord"
           >
-            <SectionView id={activeSection} />
-          </div>
-        </main>
-      </div>
+            {messages.app.skipToContent}
+          </a>
+
+          <Sidebar activeSection={activeSection} onSelect={selectSection} />
+
+          <main
+            id={MAIN_ID}
+            ref={mainRef}
+            tabIndex={-1}
+            className="@container min-w-0 flex-1 overflow-x-hidden overflow-y-auto focus:outline-none"
+          >
+            <div
+              key={activeSection}
+              className="mx-auto w-full max-w-[1800px] animate-enter px-6 py-6 lg:px-10 lg:py-7 2xl:px-14"
+            >
+              <SectionView id={activeSection} onNavigate={selectSection} />
+            </div>
+          </main>
+        </div>
+      </ScanProvider>
     </SystemOverviewProvider>
   );
 }

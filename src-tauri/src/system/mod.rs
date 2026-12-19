@@ -8,3 +8,4 @@ mod usage;
 
 pub use collect::{ProbeError, RawCpu, RawDrive, RawMemory, RawOs, SystemProbe, collect};
 pub use models::SystemOverview;
+pub use usage::MAX_SAFE_BYTES;

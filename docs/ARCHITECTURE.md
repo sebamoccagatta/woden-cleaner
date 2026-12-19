@@ -221,4 +221,11 @@ Nunca se ejecutan pruebas destructivas sobre rutas reales del usuario. Los tests
 - **Frontend:** `features/system-overview` mantiene una única lectura compartida por Inicio y Almacenamiento (`SystemOverviewProvider`), con carga inicial, error recuperable, datos parciales, actualización manual y una sola solicitud en vuelo. No hay polling. Umbrales visuales de ocupación: ≥ 85 % advertencia, ≥ 95 % crítico (ocupación, no salud del disco). Los tamaños se muestran en base 1024 con las etiquetas de Explorer (KB, MB, GB).
 - **Registro:** solo se leen, en modo lectura, `DisplayVersion` (versión de la edición, p. ej. 24H2) y `ProcessorNameString`, con claves constantes. No se escribe nada.
 
-Todavía no existe lógica de escaneo ni de limpieza; los módulos `scanner`, `planner`, `safety` y `executor` se crean con `feat/scan-engine` y siguientes.
+`feat/scan-engine` agrega el análisis de solo lectura; sus reglas están en [SCAN.md](SCAN.md):
+
+- **Comandos IPC:** `start_scan(categories)`, `get_scan_status()`, `cancel_scan(sessionId)`, `get_scan_summary(sessionId)` y `get_scan_candidates(sessionId, category, search, eligibility, sort, order, offset, limit)`. Solo reciben códigos de categoría conocidos, ids de sesión opacos y valores acotados (texto de búsqueda de hasta 200 caracteres, enums, paginación de 1 a 100); nunca rutas. Los modelos están en `src-tauri/src/scanner/models.rs` y se reflejan en `src/shared/ipc/scan.ts`.
+- **Backend:** `safety/` (validación de rutas, atributos, raíces protegidas y protección por tipo) y `scanner/` (categorías, recorrido, almacén con deduplicación por identidad y consultas, sesiones con cancelación cooperativa) son independientes de Tauri y se testean con una plataforma en memoria con fallas inyectables. `platform/windows/scan.rs` implementa el puerto `ScanPlatform` con handles de solo lectura; sus tests crean árboles reales en directorios temporales (junctions, hard links, sustituciones).
+- **Riesgo y elegibilidad separados:** cada entrada tiene riesgo (bajo, medio, alto) y elegibilidad (elegible, requiere revisión, protegido, no verificable) con motivo. Solo lo elegible suma al espacio potencialmente recuperable.
+- **Frontend:** `features/scan` (proveedor compartido, progreso, resultados con búsqueda, filtro, orden y paginación resueltos por el backend) y `features/cleanup` (revisión; el botón de limpiar sigue deshabilitado).
+
+Todavía no existe limpieza: `planner` y `executor` se crean en ramas siguientes.

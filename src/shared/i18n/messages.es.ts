@@ -59,9 +59,9 @@ export const es = {
     cleanup: {
       label: "Limpieza",
       description: "Revisá lo encontrado, armá un plan y confirmalo antes de limpiar.",
-      emptyTitle: "Limpieza con plan y confirmación",
+      emptyTitle: "Todavía no hay resultados para revisar",
       emptyDescription:
-        "Cuando el análisis esté disponible, vas a revisar acá lo que encuentre y a confirmar un plan antes de eliminar algo.",
+        "Iniciá un análisis desde Inicio. Lo que encuentre aparece acá, agrupado por categoría, para que lo revises. Analizar nunca modifica archivos.",
       capabilities: [
         "Revisión de cada elemento antes de incluirlo",
         "Plan con vista previa del espacio estimado",
@@ -143,10 +143,204 @@ export const es = {
     note: "Cada unidad es un volumen de Windows: dos letras pueden estar en el mismo disco físico. Los valores son los accesibles para tu usuario.",
     drivesTitle: "Unidades",
   },
+  /** Read-only scan engine: categories, progress, results and candidates. */
+  scan: {
+    categoriesLabel: "Categorías a analizar",
+    categories: {
+      "user-temp": {
+        label: "Temporales del usuario",
+        description: "Archivos temporales de tu cuenta con más de 7 días.",
+      },
+      "windows-temp": {
+        label: "Temporales de Windows",
+        description: "Carpeta temporal del sistema, solo lo accesible sin administrador.",
+      },
+      "thumbnail-cache": {
+        label: "Caché de miniaturas",
+        description: "Bases de miniaturas del Explorador que Windows regenera.",
+      },
+      "error-reports": {
+        label: "Informes de errores",
+        description: "Informes de Windows archivados o en cola, con más de 7 o 14 días.",
+      },
+    },
+    progress: {
+      label: "Progreso del análisis",
+      indeterminate: "Analizando: el total se conoce al terminar",
+      current: "Categoría actual",
+      files: "Archivos examinados",
+      candidates: "Candidatos",
+      reclaimable: "Potencialmente recuperable (elegibles)",
+      duration: "Duración",
+    },
+    outcome: {
+      completed: "Análisis completo",
+      partial: "Análisis finalizado con omisiones",
+      cancelled: "Análisis cancelado: los resultados son parciales",
+      failed: "El análisis no pudo completarse",
+      failedDescription: "No se modificó nada en el equipo. Podés volver a intentarlo.",
+      nothingFound: "No se encontraron archivos para revisar en las categorías elegidas.",
+    },
+    incomplete: {
+      title: "Resultados incompletos",
+      cancelled: "Se canceló antes de terminar.",
+      entryLimit: (max: string) => `Se alcanzó el límite de ${max} elementos examinados.`,
+      candidateLimit: (max: string) => `Se alcanzó el límite de ${max} candidatos en memoria.`,
+      depthLimit: "Algunas carpetas eran demasiado profundas y no se examinaron.",
+      inaccessibleLocations: "Algunas ubicaciones no se pudieron abrir con permisos de usuario.",
+      skippedItems:
+        "Algunos archivos no se pudieron verificar (en uso, sin acceso, con datos dudosos o cambiaron): figuran como no verificables o se omitieron, y no suman espacio.",
+    },
+    categoryStatus: {
+      pending: "Pendiente",
+      running: "Analizando",
+      completed: "Completa",
+      partial: "Parcial",
+      unavailable: "No disponible",
+      cancelled: "Cancelada",
+      skipped: "No analizada",
+    },
+    rootLocation: {
+      userTemp: "Temporales de tu cuenta",
+      windowsTemp: "Temporales de Windows",
+      explorerCache: "Caché del Explorador",
+      userReportArchive: "Informes archivados de tu cuenta",
+      userReportQueue: "Informes en cola de tu cuenta",
+      systemReportArchive: "Informes archivados del sistema",
+      systemReportQueue: "Informes en cola del sistema",
+    },
+    rootStatus: {
+      pending: "No analizada",
+      scanned: "Analizada",
+      partial: "Analizada en parte",
+      missing: "No existe",
+      inaccessible: "Sin acceso con permisos de usuario",
+      unverifiable: "No se pudo verificar como segura",
+      protected: "Ubicación protegida",
+      cancelled: "Cancelada",
+    },
+    skipped: {
+      title: "Omitidos",
+      recent: "Recientes",
+      notAllowlisted: "Fuera de la categoría",
+      reparsePoint: "Enlaces o puntos de montaje",
+      cloudOrOffline: "En la nube o sin conexión",
+      protected: "Solo lectura, de sistema o en carpeta protegida",
+      invalidName: "Nombre no válido",
+      uncertainMetadata: "Tamaño dudoso",
+      vanished: "Desaparecieron",
+      changedDuringScan: "Cambiaron durante el análisis",
+      duplicate: "Duplicados (mismo archivo)",
+      unsupported: "No soportados",
+    },
+    stats: {
+      candidates: (count: number) => (count === 1 ? "1 candidato" : `${count} candidatos`),
+      examined: (count: number) =>
+        count === 1 ? "1 archivo examinado" : `${count} archivos examinados`,
+      reclaimable: (bytes: string) => `${bytes} potencialmente recuperables (elegibles)`,
+      review: (bytes: string) => `${bytes} más en archivos que requieren revisión`,
+      excluded: (count: number, bytes: string) =>
+        count === 1
+          ? `1 archivo protegido o no verificable (${bytes}) que no suma espacio`
+          : `${count} archivos protegidos o no verificables (${bytes}) que no suman espacio`,
+    },
+    reason: {
+      staleTemporaryFile: "Temporal del usuario",
+      staleSystemTemporaryFile: "Temporal del sistema",
+      thumbnailCacheFile: "Caché de miniaturas",
+      archivedErrorReport: "Informe de error archivado",
+      queuedErrorReport: "Informe de error en cola",
+    },
+    age: (days: number) =>
+      days === 1 ? "sin cambios hace 1 día" : `sin cambios hace ${days} días`,
+    ageUnknown: "antigüedad desconocida",
+    risk: {
+      low: "Riesgo bajo",
+      medium: "Riesgo medio",
+      high: "Riesgo alto",
+    },
+    eligibility: {
+      eligible: "Elegible",
+      needsReview: "Requiere revisión",
+      protected: "Protegido",
+      notVerifiable: "No verificable",
+    },
+    eligibilityReason: {
+      virtualDisk: "Disco virtual: puede contener un sistema o los datos de una máquina virtual.",
+      database: "Base de datos que esta categoría no reconoce.",
+      credential: "Puede contener credenciales, certificados o claves privadas.",
+      sensitiveConfig: "Archivo de configuración sensible.",
+      executable: "Programa, biblioteca o script: una aplicación puede necesitarlo.",
+      nativeModule: "Módulo nativo (por ejemplo de Node.js) que carga una aplicación.",
+      installer:
+        "Instalador o recurso de instalación: puede hacer falta para reparar o desinstalar.",
+      unrecognizedType: "Tipo de archivo no reconocido como temporal: revisalo antes de decidir.",
+      hardLinked: "Tiene otros vínculos físicos: eliminar este nombre no libera espacio.",
+      inaccessible: "No se pudo abrir para verificarlo (en uso o sin acceso).",
+      uncertainTimestamps: "Sus fechas no son confiables: no se puede saber su antigüedad.",
+      unknownAllocation: "No se pudo determinar cuánto ocupa en disco.",
+      unreadableMetadata: "No se pudieron leer sus metadatos.",
+    },
+    candidate: {
+      logical: "Tamaño",
+      allocated: "En disco",
+      reclaimable: "Recuperable",
+      modified: "Modificado",
+      unknown: "Desconocido",
+      excluded: "No suma",
+    },
+    list: {
+      title: (category: string) => `Archivos encontrados: ${category}`,
+      loading: "Cargando resultados…",
+      error: "No se pudieron cargar los resultados.",
+      retry: "Reintentar",
+      empty: "Esta categoría no tiene archivos para revisar.",
+      noMatches: "Ningún archivo coincide con la búsqueda o el filtro.",
+      clearFilters: "Quitar búsqueda y filtro",
+      range: (from: number, to: number, total: number) => `${from}–${to} de ${total}`,
+      previous: "Anterior",
+      next: "Siguiente",
+      pagination: "Paginación de resultados",
+      paginationTop: "Paginación de resultados (arriba)",
+      paginationBottom: "Paginación de resultados (abajo)",
+      controls: "Buscar, filtrar y ordenar resultados",
+      search: "Buscar por nombre o ruta",
+      searchPlaceholder: "Buscar por nombre o ruta…",
+      filter: "Filtrar por elegibilidad",
+      filterAll: "Todos",
+      filterOption: (label: string, count: string) => `${label} (${count})`,
+      sort: "Ordenar",
+      sortOptions: {
+        "size-desc": "Más grandes primero",
+        "size-asc": "Más chicos primero",
+        "age-desc": "Más antiguos primero",
+        "age-asc": "Más recientes primero",
+        "risk-desc": "Mayor riesgo primero",
+        "risk-asc": "Menor riesgo primero",
+      },
+    },
+    errors: {
+      start: "No se pudo iniciar el análisis.",
+      cancel: "No se pudo cancelar el análisis.",
+      status: "No se pudo leer el estado del análisis.",
+    },
+    disclaimer:
+      "La clasificación usa nombre, ubicación, atributos y metadatos; no lee el contenido, así que un archivo sensible renombrado podría parecer temporal. «Elegible» no autoriza a eliminarlo: una limpieza futura aplicará reglas adicionales y volverá a verificar cada elemento.",
+  },
+  cleanupPage: {
+    resultsTitle: "Resultados del último análisis",
+    categoriesLabel: "Categorías analizadas",
+    cleanAction: "Limpiar seleccionados",
+    cleanUnavailable:
+      "La limpieza todavía no está implementada. Por ahora podés revisar lo encontrado; nada se elimina.",
+    startedAt: (time: string) => `Análisis de las ${time}`,
+  },
   dashboard: {
     engine: {
       label: "Motor de análisis",
-      unavailable: "No disponible",
+      ready: "Listo",
+      running: "Analizando",
+      cancelling: "Cancelando",
     },
     scan: {
       eyebrow: "Análisis de solo lectura",
@@ -154,7 +348,11 @@ export const es = {
       description:
         "Busca archivos temporales, cachés y restos de instalaciones sin modificar nada. Vos decidís qué se limpia.",
       action: "Iniciar análisis",
-      actionUnavailable: "El motor de análisis llega en una próxima versión.",
+      cancel: "Cancelar análisis",
+      cancelling: "Cancelando…",
+      review: "Revisar resultados",
+      helper: "Solo lee archivos. No pide permisos de administrador ni modifica nada.",
+      noCategory: "Elegí al menos una categoría para analizar.",
       stepsLabel: "Flujo de limpieza",
       steps: ["Analizar", "Revisar", "Confirmar", "Limpiar"],
     },
@@ -163,11 +361,17 @@ export const es = {
       reclaimable: {
         label: "Espacio recuperable",
         hint: "Se estima cuando se haga un análisis",
+        value: "Estimado sobre archivos elegibles: se confirma al revisar cada uno",
       },
       detected: {
         label: "Archivos detectados",
         hint: "Se cuentan cuando se haga un análisis",
+        value: (needsReview: number) =>
+          needsReview === 0
+            ? "Candidatos elegibles"
+            : `Candidatos · ${needsReview} requieren revisión individual`,
       },
+      partial: "Último análisis incompleto",
       lastCleanup: {
         label: "Última limpieza",
         hint: "Se mostrará con el historial",

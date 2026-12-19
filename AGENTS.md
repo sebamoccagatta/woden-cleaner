@@ -11,6 +11,7 @@ Documentos de referencia (leer el que aplique, no duplicarlos acá):
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): módulos, límites de confianza, contrato IPC, flujo de limpieza.
 - [docs/SECURITY.md](docs/SECURITY.md): políticas obligatorias, modelo de amenazas, criterios de aceptación.
 - [docs/ROADMAP.md](docs/ROADMAP.md): ramas y fases.
+- [docs/SCAN.md](docs/SCAN.md): reglas del motor de análisis (categorías, protección, elegibilidad, límites).
 
 ## Reglas no negociables
 
@@ -64,6 +65,7 @@ pnpm rust:test            # cargo test --locked
 - Nunca trabajar sobre `main`. Una rama por funcionalidad según [docs/ROADMAP.md](docs/ROADMAP.md).
 - Prefijos: `feat/`, `fix/`, `docs/`, `chore/`, `refactor/`, `test/`.
 - [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `docs:`, `chore:`…), sin atribuciones de IA en los mensajes.
+- Finales de línea: el repositorio usa LF (Prettier `endOfLine: "lf"`). Sin `.gitattributes`, con `core.autocrlf=true` Git puede listar archivos como modificados sin cambios de contenido (`git diff` vacío): no revertirlos. `git update-index --refresh` no alcanza; si `git hash-object --no-filters <archivo>` coincide con el blob del índice y de `HEAD`, `git add <archivo>` solo renueva la caché de stat (mismo blob, sin diff staged). La normalización propuesta es agregar `.gitattributes` con `* text=auto eol=lf` en una rama `chore/` propia.
 
 ## Testing
 

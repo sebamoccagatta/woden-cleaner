@@ -8,6 +8,23 @@ import { SECTIONS } from "./sections";
 
 // The app reads the machine on mount; tests answer with fixed data, never the real hardware.
 vi.mock("../features/system-overview/service", () => ({ fetchSystemOverview: vi.fn() }));
+vi.mock("../features/scan/service", () => ({
+  startScan: vi.fn(),
+  fetchScanStatus: vi.fn().mockResolvedValue({
+    sessionId: null,
+    state: "idle",
+    categories: [],
+    currentCategory: null,
+    filesExamined: 0,
+    directoriesExamined: 0,
+    candidatesFound: 0,
+    reclaimableBytes: 0,
+    elapsedMs: 0,
+  }),
+  cancelScan: vi.fn(),
+  fetchScanSummary: vi.fn(),
+  fetchScanCandidates: vi.fn(),
+}));
 const fetchMock = vi.mocked(fetchSystemOverview);
 
 beforeEach(() => {
@@ -66,7 +83,9 @@ describe("App shell navigation", () => {
   it("labels every secondary section as a not-yet-implemented feature, never as 'no results'", () => {
     render(<App />);
     const nav = getNav();
-    for (const section of SECTIONS.filter((candidate) => candidate.id !== "home")) {
+    for (const section of SECTIONS.filter(
+      (candidate) => candidate.id !== "home" && candidate.id !== "cleanup",
+    )) {
       fireEvent.click(
         within(nav).getByRole("button", { name: messages.sections[section.id].label }),
       );

@@ -1,13 +1,19 @@
-//! Win32 adapters for the read-only system information. Every `unsafe` block
-//! in the crate lives under `platform/` with its `// SAFETY:` justification.
+//! Win32 adapters for the read-only system information and the scan engine.
+//! Every `unsafe` block in the crate lives under `platform/` with its
+//! `// SAFETY:` justification.
 //!
-//! Only query APIs are used: no process is spawned, nothing is written,
-//! no file or directory is enumerated, and no administrator rights are needed.
+//! Only query APIs are used: no process is spawned, nothing is written, and no
+//! administrator rights are needed. Directory enumeration happens only in
+//! `scan`, inside the authorized roots, with read-attribute handles.
 
+mod known_folders;
 mod machine;
 mod registry;
+mod scan;
 mod volumes;
 mod wide;
+
+pub use scan::WindowsScanPlatform;
 
 use windows_sys::Win32::Foundation::GetLastError;
 
