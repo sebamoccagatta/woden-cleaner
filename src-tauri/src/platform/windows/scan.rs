@@ -72,6 +72,13 @@ impl Drop for Handle {
     }
 }
 
+// SAFETY: a kernel file handle is valid in the whole process, not only on
+// the thread that opened it, and `Handle` owns it exclusively (closed once,
+// on drop). Moving it to another thread (the cleanup worker holding the
+// instance lock and its record) is therefore sound. It is not `Sync`: shared
+// references across threads are not needed and stay impossible.
+unsafe impl Send for Handle {}
+
 /// An open directory plus its listing buffer.
 pub struct DirHandle {
     handle: Handle,
@@ -129,11 +136,15 @@ impl ScanPlatform for WindowsScanPlatform {
 }
 
 impl DirHandle {
-    fn new(handle: Handle) -> Self {
+    pub(super) fn new(handle: Handle) -> Self {
         Self {
             handle,
             buffer: vec![0u64; LISTING_WORDS],
         }
+    }
+
+    pub(super) fn handle(&self) -> &Handle {
+        &self.handle
     }
 }
 
@@ -393,7 +404,7 @@ fn open_root_with(
     })
 }
 
-fn read_dir(
+pub(super) fn read_dir(
     dir: &mut DirHandle,
     sink: &mut dyn FnMut(DirEntry) -> ControlFlow<()>,
 ) -> Result<(), FsError> {

@@ -34,26 +34,32 @@
 //! nothing is opened for data access, no ownership or permission is changed
 //! and no privilege is enabled.
 //!
-//! `delete` can only be called with a `DestructivePermit`, which only test
-//! builds can create: the production binary only ever opens files with
-//! `Access::Inspect`.
+//! `delete` can only be called with a `DestructivePermit`. The normal binary
+//! cannot build one (a fixture permit exists only in test builds and a
+//! production permit needs a `ProductionCategory`, which has no values), so
+//! it only ever opens files with `Access::Inspect` or
+//! `Access::InspectHeader`. A production run would open each file with
+//! `Access::DeleteWithHeader` and read its header through that handle.
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-    FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_OPTIONS, NtCreateFile,
+    FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION, NTCREATEFILE_CREATE_OPTIONS,
+    NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
-    HANDLE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+    ERROR_HANDLE_EOF, GetLastError, HANDLE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
+    UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_BASIC_INFO, FILE_COMPRESSION_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_DO_NOT_DELETE, FILE_DISPOSITION_FLAG_FORCE_IMAGE_SECTION_CHECK,
-    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileDispositionInfoEx, GetDiskFreeSpaceExW,
-    GetDriveTypeW, SYNCHRONIZE, SetFileInformationByHandle,
+    FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileDispositionInfoEx,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationByHandleW, ReadFile, SYNCHRONIZE,
+    SetFileInformationByHandle,
 };
-use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::IO::{IO_STATUS_BLOCK, OVERLAPPED};
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
 use super::known_folders;
@@ -64,7 +70,7 @@ use super::scan::{
 use super::volumes;
 use super::wide::to_wide;
 use crate::cleanup::{
-    Access, CleanupPlatform, DeleteError, DestructivePermit, Observed, TargetRequest,
+    Access, CleanupPlatform, DeleteError, DestructivePermit, Observed, RootFacts, TargetRequest,
 };
 use crate::safety::{
     AttributeVerdict, attr, classify_directory, is_direct_child, same_path, validate_component,
@@ -74,11 +80,11 @@ use crate::scanner::{FileTimes, FsError, KnownBase};
 
 /// Directories are held without delete sharing: they cannot be renamed or
 /// deleted while the file below them is handled.
-const HOLD_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+pub(super) const HOLD_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 /// Longest component accepted, in UTF-16 units (NTFS allows 255).
 const MAX_COMPONENT_UNITS: usize = 255;
 
-/// Real file system. Production only inspects (`Access::Inspect`).
+/// Real file system. The normal binary only inspects (no permit exists).
 pub struct WindowsCleanupPlatform;
 
 /// The opened file plus every directory held above it. The file handle is
@@ -86,7 +92,9 @@ pub struct WindowsCleanupPlatform;
 pub struct Target {
     file: Handle,
     access: Access,
-    _chain: Vec<Handle>,
+    chain: Vec<Handle>,
+    /// Position of the authorized root in `chain`.
+    root: usize,
 }
 
 impl CleanupPlatform for WindowsCleanupPlatform {
@@ -110,6 +118,22 @@ impl CleanupPlatform for WindowsCleanupPlatform {
 
     fn observe(&self, target: &Target) -> Result<Observed, FsError> {
         observe(&target.file)
+    }
+
+    fn inspect_root(&self, root_path: &str) -> Result<RootFacts, FsError> {
+        let (chain, _) = hold_root(root_path)?;
+        root_facts(chain.last().ok_or(FsError::Other)?)
+    }
+
+    fn root_facts(&self, target: &Target) -> Result<RootFacts, FsError> {
+        root_facts(target.chain.get(target.root).ok_or(FsError::Other)?)
+    }
+
+    fn read_header(&self, target: &Target, buffer: &mut [u8]) -> Result<usize, FsError> {
+        if !target.access.reads_header() {
+            return Err(FsError::Unsupported);
+        }
+        read_at_start(&target.file, buffer)
     }
 
     fn delete(
@@ -138,6 +162,7 @@ pub(super) fn open_target(
     if !same_path(&root_path, request.expected_root) {
         return Err(FsError::PathMismatch);
     }
+    let root = chain.len().checked_sub(1).ok_or(FsError::Other)?;
 
     let mut parent_path = root_path;
     for name in folders {
@@ -169,9 +194,21 @@ pub(super) fn open_target(
     let parent = chain.last().ok_or(FsError::Other)?;
     let (rights, share) = match access {
         Access::Inspect => (FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL),
+        // Reads the header only; sharing everything, it blocks nobody.
+        Access::InspectHeader => (
+            FILE_READ_ATTRIBUTES | FILE_READ_DATA | SYNCHRONIZE,
+            SHARE_ALL,
+        ),
         // No sharing: fails if anyone holds data or delete access, and keeps
         // everyone from gaining it while the handle is open.
         Access::Delete => (DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0),
+        // The same, plus read-data rights: a production run reads the header
+        // through the very handle it may delete with. Sharing nothing, the
+        // header cannot change while the handle is held.
+        Access::DeleteWithHeader => (
+            DELETE | FILE_READ_ATTRIBUTES | FILE_READ_DATA | SYNCHRONIZE,
+            0,
+        ),
     };
     let file = open_relative(parent, file_name, rights, share, FILE_NON_DIRECTORY_FILE)?;
     let observed = observe(&file)?;
@@ -182,7 +219,8 @@ pub(super) fn open_target(
         Target {
             file,
             access,
-            _chain: chain,
+            chain,
+            root,
         },
         observed,
     ))
@@ -191,7 +229,7 @@ pub(super) fn open_target(
 /// Opens the root and every directory above it by path, binding each one to
 /// its parent, and keeps all of them open without delete sharing. Returns the
 /// handles (the root last) and the root's canonical path.
-fn hold_root(path: &str) -> Result<(Vec<Handle>, String), FsError> {
+pub(super) fn hold_root(path: &str) -> Result<(Vec<Handle>, String), FsError> {
     validate_root(path).map_err(|_| FsError::PathMismatch)?;
     let letter = char::from(path.as_bytes()[0]).to_ascii_uppercase();
     let volume_root = format!("{letter}:\\");
@@ -240,6 +278,22 @@ fn open_relative(
     share: u32,
     kind: NTCREATEFILE_CREATE_OPTIONS,
 ) -> Result<Handle, FsError> {
+    create_relative(parent, name, access, share, FILE_OPEN, kind)
+}
+
+/// `NtCreateFile` of one plain name inside the directory `parent` with an
+/// explicit disposition (`FILE_OPEN`, `FILE_CREATE`, `FILE_OPEN_IF`). A
+/// reparse point is never followed: with `FILE_OPEN_REPARSE_POINT` it is
+/// opened itself (and refused by the caller's attribute check), and
+/// `FILE_CREATE` fails on any existing name, reparse points included.
+pub(super) fn create_relative(
+    parent: &Handle,
+    name: &str,
+    access: u32,
+    share: u32,
+    disposition: NTCREATEFILE_CREATE_DISPOSITION,
+    options: NTCREATEFILE_CREATE_OPTIONS,
+) -> Result<Handle, FsError> {
     validate_component(name).map_err(|_| FsError::PathMismatch)?;
     let mut units: Vec<u16> = name.encode_utf16().collect();
     if units.is_empty() || units.len() > MAX_COMPONENT_UNITS {
@@ -264,9 +318,9 @@ fn open_relative(
     // SAFETY: every pointer refers to a live local value for the whole call:
     // `object_name` points into `units` (length in bytes, no terminator
     // needed), `attributes` names a valid open directory handle as its root.
-    // `FILE_OPEN` only opens existing objects; no allocation size or extended
-    // attributes are passed. On success `handle` receives a new handle owned
-    // by the returned `Handle`.
+    // No allocation size or extended attributes are passed; new files get
+    // normal attributes and the inherited security. On success `handle`
+    // receives a new handle owned by the returned `Handle`.
     let status = unsafe {
         NtCreateFile(
             &raw mut handle,
@@ -276,8 +330,8 @@ fn open_relative(
             std::ptr::null(),
             0,
             share,
-            FILE_OPEN,
-            kind | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            disposition,
+            options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             std::ptr::null(),
             0,
         )
@@ -294,7 +348,7 @@ fn open_relative(
 
 /// Metadata read through the file's own handle. Reparse points and
 /// directories are refused here as well, whatever the open options said.
-fn observe(file: &Handle) -> Result<Observed, FsError> {
+pub(super) fn observe(file: &Handle) -> Result<Observed, FsError> {
     let basic: FILE_BASIC_INFO = query(file)?;
     if basic.FileAttributes & attr::REPARSE_POINT != 0 {
         return Err(FsError::ReparsePoint);
@@ -339,7 +393,7 @@ fn delete(
     permit: &DestructivePermit,
     verify: &dyn Fn(&Observed) -> bool,
 ) -> Result<(), DeleteError> {
-    if target.access != Access::Delete {
+    if !target.access.deletes() {
         return Err(DeleteError::Refused(FsError::Unsupported));
     }
     let path = final_path(&target.file).map_err(DeleteError::Refused)?;
@@ -390,7 +444,88 @@ pub(super) fn set_disposition(file: &Handle, flags: u32) -> Result<(), FsError> 
     Ok(())
 }
 
-fn free_space(path: &str) -> Option<u64> {
+/// Identity and volume of a held root folder, read from its own handle.
+/// `hold_root` already refused anything but a fixed local drive.
+fn root_facts(root: &Handle) -> Result<RootFacts, FsError> {
+    Ok(RootFacts {
+        identity: identity(root)?,
+        ntfs: volume_is_ntfs(root)?,
+        local_fixed: true,
+    })
+}
+
+/// `true` when the volume holding `handle` reports exactly `NTFS`.
+pub(super) fn volume_is_ntfs(handle: &Handle) -> Result<bool, FsError> {
+    let mut name = [0u16; 32];
+    // SAFETY: the handle is valid; `name` is a writable buffer of the stated
+    // length in characters; every other output is optional and passed null.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            handle.0,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(last_fs_error());
+    }
+    let len = name
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(name.len());
+    Ok(String::from_utf16(&name[..len]).is_ok_and(|fs| fs == "NTFS"))
+}
+
+/// Reads from offset 0 until `buffer` is full or the file ends, through a
+/// handle opened for synchronous I/O with read-data access.
+pub(super) fn read_at_start(file: &Handle, buffer: &mut [u8]) -> Result<usize, FsError> {
+    let mut total = 0usize;
+    while total < buffer.len() {
+        let rest = &mut buffer[total..];
+        let wanted = u32::try_from(rest.len()).unwrap_or(u32::MAX);
+        let offset = u64::try_from(total).map_err(|_| FsError::Other)?;
+        let mut overlapped = OVERLAPPED::default();
+        overlapped.Anonymous.Anonymous.Offset = offset as u32;
+        overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+        let mut read = 0u32;
+        // SAFETY: the handle is valid and synchronous; `rest` is writable for
+        // `wanted` bytes; `overlapped` only carries the offset and lives for
+        // the whole (synchronous) call; `read` receives the byte count.
+        let ok = unsafe {
+            ReadFile(
+                file.0,
+                rest.as_mut_ptr(),
+                wanted,
+                &raw mut read,
+                &raw mut overlapped,
+            )
+        };
+        if ok == 0 {
+            // Reading at or past the end of the file reports EOF.
+            if last_error_is_eof() {
+                break;
+            }
+            return Err(last_fs_error());
+        }
+        if read == 0 {
+            break;
+        }
+        total += read as usize;
+    }
+    Ok(total)
+}
+
+fn last_error_is_eof() -> bool {
+    // SAFETY: reads the calling thread's last-error value.
+    unsafe { GetLastError() == ERROR_HANDLE_EOF }
+}
+
+pub(super) fn free_space(path: &str) -> Option<u64> {
     validate_root(path).ok()?;
     let letter = char::from(*path.as_bytes().first()?).to_ascii_uppercase();
     let wide = to_wide(&format!("{letter}:\\"));

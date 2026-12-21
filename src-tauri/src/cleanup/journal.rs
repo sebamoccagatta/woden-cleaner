@@ -1,40 +1,69 @@
 //! Persistent record of destructive executions (`docs/CLEANUP.md`, "Registro
-//! y recuperación ante interrupciones").
+//! persistente y recuperación").
 //!
-//! One JSON-lines file per execution. The `begin` record is written and
+//! One JSON-lines record per execution. The `begin` record is written and
 //! flushed to disk before anything is deleted; each file gets an `intent`
-//! record (its position in the plan and its candidate id) before its
-//! deletion starts and an `outcome` record after it; `finish` is written
-//! last. Only ids, file names, categories, sizes and outcomes are stored: no
-//! contents, no full paths, no credentials.
+//! record (its position in the plan, candidate id, file name and native
+//! identity) before its deletion starts and an `outcome` record after it;
+//! `finish` is written last. Only ids, file names, identities, categories,
+//! sizes and outcomes are stored: no contents, no full paths, no credentials.
 //!
-//! Reading a journal back (`interrupted_runs`) parses every line into a typed
-//! record and validates the whole sequence: one `begin` first, for this plan;
-//! intents in plan order, each followed by the outcome of that same
-//! operation; no duplicates; a `finish` whose counts match the recorded
-//! outcomes; nothing after it; every line complete and valid. Anything else
-//! is reported as interrupted or corrupt with the reason, never as a
-//! success. An intent without an outcome is listed as *unresolved*: its
-//! result is unknown and nothing retries it.
-
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::path::Path;
+//! Storage lives in `platform::windows::journal_store` (handle-relative,
+//! exclusive creation, write-through and flush). This module owns the record
+//! format and reads it back: every line is parsed into a typed record and the
+//! whole sequence is validated (one `begin` first, for this plan; intents in
+//! plan order, each followed by the outcome of that same operation; no
+//! duplicates; a `finish` whose counts match the recorded outcomes; nothing
+//! after it; every line complete). Anything else is reported with the
+//! reason, never as a success. An intent without an outcome is *uncertain*:
+//! its result is unknown and nothing retries it. A journal never authorizes
+//! anything.
 
 use std::collections::HashSet;
+use std::io;
 
 use serde::{Deserialize, Serialize};
 
-use super::executor::{ExecutionMode, ExecutionState, ItemOutcome, Outcome};
+use super::executor::{ExecutionMode, ExecutionState, ItemOutcome, Outcome, OutcomeReason};
 use super::plan::MAX_ID_LEN;
 use super::policy::BlockReason;
-use crate::scanner::CategoryId;
+use super::production::ProductionBlock;
+use crate::scanner::{CategoryId, FileIdentity};
 
-/// Interrupted executions reported at most (newest files are not favored:
-/// the list only needs to show that something was interrupted).
-const MAX_RUNS: usize = 50;
-/// Larger files are reported as interrupted without being parsed.
-const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Largest record file written or read. 1000 items fit with room to spare.
+pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Longest file name accepted in a record, in characters (NTFS allows 255).
+const MAX_NAME_CHARS: usize = 255;
+
+/// Native identity as stored: volume serial and the 128-bit file id in hex.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecordedIdentity {
+    pub volume_serial: u64,
+    pub file_id: String,
+}
+
+impl RecordedIdentity {
+    pub fn of(identity: &FileIdentity) -> Self {
+        let file_id = identity
+            .file_id
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Self {
+            volume_serial: identity.volume_serial,
+            file_id,
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        self.file_id.len() == 32
+            && self
+                .file_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }
+}
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -51,11 +80,31 @@ pub enum Record<'a> {
     },
     /// Written, and flushed, right before the operation starts.
     #[serde(rename_all = "camelCase")]
-    Intent { index: u32, candidate_id: &'a str },
+    Intent {
+        index: u32,
+        candidate_id: &'a str,
+        name: &'a str,
+        identity: RecordedIdentity,
+    },
     #[serde(rename_all = "camelCase")]
     Outcome {
         index: u32,
+        #[serde(serialize_with = "recorded_outcome")]
         outcome: &'a ItemOutcome,
+    },
+    /// Production runs only: a file refused before its operation started
+    /// (no `intent`), with the specific cause, so it survives a restart.
+    /// Absent from older records, which stay valid.
+    #[serde(rename_all = "camelCase")]
+    Skip {
+        index: u32,
+        candidate_id: &'a str,
+        name: &'a str,
+        category: CategoryId,
+        reason: OutcomeReason,
+        blocked: Option<BlockReason>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        production_blocked: Option<ProductionBlock>,
     },
     #[serde(rename_all = "camelCase")]
     Finish {
@@ -71,43 +120,52 @@ pub enum Record<'a> {
     },
 }
 
+/// The outcome exactly as `StoredOutcome` reads it back. The production
+/// verdict stays in the in-memory report: the record schema (read with
+/// `deny_unknown_fields`) is unchanged, and `reason` already says
+/// `productionRejected` when the strict rule refused a file.
+fn recorded_outcome<S: serde::Serializer>(
+    outcome: &&ItemOutcome,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Recorded<'a> {
+        candidate_id: &'a str,
+        name: &'a str,
+        category: CategoryId,
+        outcome: Outcome,
+        reason: Option<OutcomeReason>,
+        blocked: Option<BlockReason>,
+        logical_bytes: u64,
+        allocated_bytes: u64,
+    }
+    Recorded {
+        candidate_id: &outcome.candidate_id,
+        name: &outcome.name,
+        category: outcome.category,
+        outcome: outcome.outcome,
+        reason: outcome.reason,
+        blocked: outcome.blocked,
+        logical_bytes: outcome.logical_bytes,
+        allocated_bytes: outcome.allocated_bytes,
+    }
+    .serialize(serializer)
+}
+
 /// Where records go. A write error stops the execution before the next
 /// deletion: nothing is deleted without a durable record first.
 pub trait Journal {
     fn write(&mut self, record: &Record<'_>) -> io::Result<()>;
 }
 
-/// Append-only file, flushed to disk after every record.
-pub struct FileJournal {
-    file: File,
-}
-
-impl FileJournal {
-    /// Creates `<dir>/<plan_id>.jsonl`; fails if it already exists, so a plan
-    /// can never be recorded twice.
-    pub fn create(dir: &Path, plan_id: &str) -> io::Result<Self> {
-        if !plan_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "plan id"));
-        }
-        fs::create_dir_all(dir)?;
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dir.join(format!("{plan_id}.jsonl")))?;
-        Ok(Self { file })
-    }
-}
-
-impl Journal for FileJournal {
-    fn write(&mut self, record: &Record<'_>) -> io::Result<()> {
-        let mut line = serde_json::to_vec(record).map_err(io::Error::other)?;
-        line.push(b'\n');
-        self.file.write_all(&line)?;
-        self.file.sync_data()
-    }
+/// One serialized record line, newline included. Used by the record writer,
+/// which only real (fixture) executions use today.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn encode(record: &Record<'_>) -> io::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(record).map_err(io::Error::other)?;
+    line.push(b'\n');
+    Ok(line)
 }
 
 /// What reading a journal back found wrong.
@@ -121,11 +179,16 @@ pub enum JournalProblem {
     Unreadable,
     /// Larger than any real journal: not parsed.
     TooLarge,
+    /// The record file has more than one name (hard link): not trusted.
+    Linked,
     /// The last line was cut before its end.
     Truncated,
     /// A line is not valid UTF-8 JSON or does not match any record schema.
     InvalidRecord,
-    /// The first record is not `begin`, or there is none.
+    /// The file holds no bytes at all: nothing can be said about the
+    /// execution (it may also be an existing record whose content was lost).
+    Empty,
+    /// The first record is not `begin`.
     MissingBegin,
     DuplicateBegin,
     /// `begin` names another plan than the file.
@@ -143,7 +206,89 @@ pub enum JournalProblem {
     RecordAfterFinish,
 }
 
+impl JournalProblem {
+    /// A crash leaves an unfinished record, possibly with its last line cut:
+    /// that is an interruption, not corruption.
+    pub fn is_interruption(self) -> bool {
+        matches!(self, JournalProblem::Unfinished | JournalProblem::Truncated)
+    }
+}
+
+/// Why an operation's result is unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UncertainReason {
+    /// Its intent was durable, no outcome was recorded.
+    NoOutcome,
+    /// The file was marked, a change showed up and the mark could not be
+    /// withdrawn: it may be gone.
+    DeleteUncertain,
+}
+
+/// An operation whose result is unknown. Never retried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UncertainItem {
+    pub candidate_id: String,
+    pub name: String,
+    pub identity: Option<RecordedIdentity>,
+    pub reason: UncertainReason,
+}
+
+/// Everything a journal proves, up to its first problem.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Summary {
+    pub started_at: Option<u64>,
+    pub finished_at: Option<u64>,
+    /// State recorded by a coherent `finish`.
+    pub terminal: Option<ExecutionState>,
+    pub files: Option<u32>,
+    pub estimated_logical_bytes: Option<u64>,
+    pub estimated_allocated_bytes: Option<u64>,
+    pub intents: u32,
+    pub outcomes: u32,
+    pub deleted: u32,
+    pub skipped: u32,
+    pub failed: u32,
+    pub deleted_logical_bytes: u64,
+    pub deleted_allocated_bytes: u64,
+    pub free_space_before: Option<u64>,
+    pub free_space_after: Option<u64>,
+    pub uncertain: Vec<UncertainItem>,
+    /// Files a production run refused before acting, with their cause.
+    pub rejections: Vec<RejectedItem>,
+    /// `None` only for a complete, consistent journal.
+    pub problem: Option<JournalProblem>,
+}
+
+/// A file a production run refused before its operation started (`skip`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RejectedItem {
+    pub candidate_id: String,
+    pub name: String,
+    pub reason: OutcomeReason,
+    pub blocked: Option<BlockReason>,
+    /// The strict rule's cause when `reason` is `productionRejected`.
+    pub production_blocked: Option<ProductionBlock>,
+}
+
+/// Causes a `skip` may record: refusals that happen before an operation
+/// starts. Anything else in a `skip` is a schema error.
+fn skippable(reason: OutcomeReason) -> bool {
+    !matches!(
+        reason,
+        OutcomeReason::Cancelled
+            | OutcomeReason::JournalUnavailable
+            | OutcomeReason::StartExpired
+            | OutcomeReason::WorkerUnavailable
+            | OutcomeReason::DeleteRefused
+            | OutcomeReason::DeleteUncertain
+    )
+}
+
 /// An execution whose journal does not prove a complete, consistent run.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InterruptedRun {
@@ -159,87 +304,58 @@ pub struct InterruptedRun {
     pub problem: JournalProblem,
 }
 
-/// Reads the journal folder (read-only) and lists executions that are not
-/// proven complete. A missing folder means there were none.
-pub fn interrupted_runs(dir: &Path) -> Vec<InterruptedRun> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut runs = Vec::new();
-    for entry in entries.flatten() {
-        if runs.len() >= MAX_RUNS {
-            break;
-        }
-        let path = entry.path();
-        let is_record = path.extension().is_some_and(|ext| ext == "jsonl")
-            && entry.file_type().is_ok_and(|kind| kind.is_file());
-        if !is_record {
-            continue;
-        }
-        let plan_id = path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if let Some(run) = inspect_file(&path, plan_id) {
-            runs.push(run);
-        }
-    }
-    runs.sort_by(|a, b| a.plan_id.cmp(&b.plan_id));
-    runs
-}
-
-fn inspect_file(path: &Path, plan_id: String) -> Option<InterruptedRun> {
-    let problem = |problem| {
-        Some(InterruptedRun {
-            plan_id: plan_id.clone(),
-            started_at: None,
-            intents: 0,
-            outcomes: 0,
-            unresolved: Vec::new(),
-            problem,
-        })
-    };
-    let Ok(meta) = fs::metadata(path) else {
-        return problem(JournalProblem::Unreadable);
-    };
-    if meta.len() > MAX_FILE_BYTES {
-        return problem(JournalProblem::TooLarge);
-    }
-    let Ok(mut file) = File::open(path) else {
-        return problem(JournalProblem::Unreadable);
-    };
-    let mut bytes = Vec::new();
-    if Read::by_ref(&mut file)
-        .take(MAX_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return problem(JournalProblem::Unreadable);
-    }
-    inspect(&bytes, &plan_id)
-}
-
 /// `None` only when the bytes are a complete, consistent journal of
 /// `plan_id`; otherwise what was read and the first problem found.
+#[cfg(test)]
 pub fn inspect(bytes: &[u8], plan_id: &str) -> Option<InterruptedRun> {
-    let mut check = Validator::new(plan_id);
-    let problem = match std::str::from_utf8(bytes) {
-        Err(_) => Some(JournalProblem::InvalidRecord),
-        Ok(text) => check.lines(text),
-    };
-    let problem = match problem {
-        Some(problem) => problem,
-        None if check.finished => return None,
-        None => JournalProblem::Unfinished,
-    };
+    let summary = summarize(bytes, plan_id);
+    let problem = summary.problem?;
     Some(InterruptedRun {
         plan_id: plan_id.to_owned(),
-        started_at: check.started_at,
-        intents: check.intents,
-        outcomes: check.outcomes,
-        unresolved: check.pending.map(|(_, id)| id).into_iter().collect(),
+        started_at: summary.started_at,
+        intents: summary.intents,
+        outcomes: summary.outcomes,
+        unresolved: summary
+            .uncertain
+            .iter()
+            .filter(|item| item.reason == UncertainReason::NoOutcome)
+            .map(|item| item.candidate_id.clone())
+            .collect(),
         problem,
     })
+}
+
+/// Reads a journal of `plan_id` as far as it is valid.
+pub fn summarize(bytes: &[u8], plan_id: &str) -> Summary {
+    let mut check = Validator::new(plan_id);
+    let problem = if bytes.len() as u64 > MAX_FILE_BYTES {
+        Some(JournalProblem::TooLarge)
+    } else {
+        match std::str::from_utf8(bytes) {
+            Err(_) => Some(JournalProblem::InvalidRecord),
+            Ok(text) => check.lines(text),
+        }
+    };
+    let problem = match problem {
+        Some(problem) => Some(problem),
+        None if check.summary.terminal.is_some() => None,
+        None => Some(JournalProblem::Unfinished),
+    };
+    let mut summary = check.summary;
+    if let Some((_, id, name, identity)) = check.pending {
+        summary.uncertain.push(UncertainItem {
+            candidate_id: id,
+            name,
+            identity: Some(identity),
+            reason: UncertainReason::NoOutcome,
+        });
+    }
+    if problem.is_some() {
+        // Only a coherent `finish` makes the terminal state trustworthy.
+        summary.terminal = None;
+    }
+    summary.problem = problem;
+    summary
 }
 
 /// Records as read back. Unknown fields or types are schema errors.
@@ -254,29 +370,40 @@ enum Stored {
         mode: ExecutionMode,
         started_at: u64,
         files: u32,
-        #[allow(dead_code)]
         estimated_logical_bytes: u64,
-        #[allow(dead_code)]
         estimated_allocated_bytes: u64,
     },
     #[serde(rename_all = "camelCase")]
-    Intent { index: u32, candidate_id: String },
+    Intent {
+        index: u32,
+        candidate_id: String,
+        name: String,
+        identity: RecordedIdentity,
+    },
     #[serde(rename_all = "camelCase")]
     Outcome { index: u32, outcome: StoredOutcome },
     #[serde(rename_all = "camelCase")]
+    Skip {
+        index: u32,
+        candidate_id: String,
+        name: String,
+        #[allow(dead_code)]
+        category: CategoryId,
+        reason: OutcomeReason,
+        blocked: Option<BlockReason>,
+        #[serde(default)]
+        production_blocked: Option<ProductionBlock>,
+    },
+    #[serde(rename_all = "camelCase")]
     Finish {
-        #[allow(dead_code)]
         state: ExecutionState,
-        #[allow(dead_code)]
         finished_at: u64,
         deleted: u32,
         skipped: u32,
         failed: u32,
         deleted_logical_bytes: u64,
         deleted_allocated_bytes: u64,
-        #[allow(dead_code)]
         free_space_before: Option<u64>,
-        #[allow(dead_code)]
         free_space_after: Option<u64>,
     },
 }
@@ -289,7 +416,7 @@ struct StoredOutcome {
     name: String,
     category: CategoryId,
     outcome: Outcome,
-    reason: Option<super::executor::OutcomeReason>,
+    reason: Option<OutcomeReason>,
     blocked: Option<BlockReason>,
     logical_bytes: u64,
     allocated_bytes: u64,
@@ -298,22 +425,15 @@ struct StoredOutcome {
 struct Validator<'a> {
     plan_id: &'a str,
     records: u32,
-    files: Option<u32>,
-    started_at: Option<u64>,
     /// Lowest index the next intent may have.
     next_index: u32,
-    /// Intent written, outcome not yet: `(index, candidate id)`.
-    pending: Option<(u32, String)>,
+    /// Intent written, outcome not yet: index, id, name, identity.
+    pending: Option<(u32, String, String, RecordedIdentity)>,
     seen: HashSet<String>,
     answered: HashSet<String>,
-    intents: u32,
-    outcomes: u32,
-    deleted: u32,
-    skipped: u32,
-    failed: u32,
-    deleted_logical: u64,
-    deleted_allocated: u64,
-    finished: bool,
+    /// Mode recorded by `begin`.
+    mode: Option<ExecutionMode>,
+    summary: Summary,
 }
 
 impl<'a> Validator<'a> {
@@ -321,27 +441,19 @@ impl<'a> Validator<'a> {
         Self {
             plan_id,
             records: 0,
-            files: None,
-            started_at: None,
             next_index: 0,
             pending: None,
             seen: HashSet::new(),
             answered: HashSet::new(),
-            intents: 0,
-            outcomes: 0,
-            deleted: 0,
-            skipped: 0,
-            failed: 0,
-            deleted_logical: 0,
-            deleted_allocated: 0,
-            finished: false,
+            mode: None,
+            summary: Summary::default(),
         }
     }
 
     /// Feeds every line; the first problem stops the reading.
     fn lines(&mut self, text: &str) -> Option<JournalProblem> {
         if text.is_empty() {
-            return Some(JournalProblem::MissingBegin);
+            return Some(JournalProblem::Empty);
         }
         // Every record ends with a newline: a last line without one was cut.
         let complete = text.ends_with('\n');
@@ -361,7 +473,7 @@ impl<'a> Validator<'a> {
     }
 
     fn feed(&mut self, record: Stored) -> Result<(), JournalProblem> {
-        if self.finished {
+        if self.summary.terminal.is_some() {
             return Err(JournalProblem::RecordAfterFinish);
         }
         self.records += 1;
@@ -370,10 +482,12 @@ impl<'a> Validator<'a> {
             mode,
             started_at,
             files,
+            estimated_logical_bytes,
+            estimated_allocated_bytes,
             ..
         } = &record
         {
-            if self.files.is_some() {
+            if self.summary.files.is_some() {
                 return Err(JournalProblem::DuplicateBegin);
             }
             if self.records != 1 {
@@ -383,24 +497,37 @@ impl<'a> Validator<'a> {
                 return Err(JournalProblem::PlanMismatch);
             }
             // Only real executions are journaled.
-            if *mode != ExecutionMode::FixtureDeletion {
+            if !matches!(
+                mode,
+                ExecutionMode::FixtureDeletion | ExecutionMode::Production
+            ) {
                 return Err(JournalProblem::InvalidRecord);
             }
-            self.files = Some(*files);
-            self.started_at = Some(*started_at);
+            self.mode = Some(*mode);
+            self.summary.files = Some(*files);
+            self.summary.started_at = Some(*started_at);
+            self.summary.estimated_logical_bytes = Some(*estimated_logical_bytes);
+            self.summary.estimated_allocated_bytes = Some(*estimated_allocated_bytes);
             return Ok(());
         }
-        let files = self.files.ok_or(JournalProblem::MissingBegin)?;
+        let files = self.summary.files.ok_or(JournalProblem::MissingBegin)?;
         match record {
             Stored::Begin { .. } => Err(JournalProblem::DuplicateBegin),
             Stored::Intent {
                 index,
                 candidate_id,
+                name,
+                identity,
             } => {
                 if self.pending.is_some() {
                     return Err(JournalProblem::IntentWithoutOutcome);
                 }
-                if candidate_id.is_empty() || candidate_id.len() > MAX_ID_LEN {
+                let valid = !candidate_id.is_empty()
+                    && candidate_id.len() <= MAX_ID_LEN
+                    && !name.is_empty()
+                    && name.chars().count() <= MAX_NAME_CHARS
+                    && identity.is_valid();
+                if !valid {
                     return Err(JournalProblem::InvalidRecord);
                 }
                 if self.seen.contains(&candidate_id) {
@@ -411,12 +538,12 @@ impl<'a> Validator<'a> {
                 }
                 self.next_index = index + 1;
                 self.seen.insert(candidate_id.clone());
-                self.pending = Some((index, candidate_id));
-                self.intents += 1;
+                self.pending = Some((index, candidate_id, name, identity));
+                self.summary.intents += 1;
                 Ok(())
             }
             Stored::Outcome { index, outcome } => {
-                let Some((pending_index, pending_id)) = &self.pending else {
+                let Some((pending_index, pending_id, _, identity)) = &self.pending else {
                     return Err(if self.answered.contains(&outcome.candidate_id) {
                         JournalProblem::DuplicateOperation
                     } else {
@@ -426,46 +553,109 @@ impl<'a> Validator<'a> {
                 if *pending_index != index || *pending_id != outcome.candidate_id {
                     return Err(JournalProblem::OutcomeWithoutIntent);
                 }
+                let summary = &mut self.summary;
                 match outcome.outcome {
                     Outcome::Deleted => {
-                        self.deleted += 1;
-                        self.deleted_logical =
-                            self.deleted_logical.saturating_add(outcome.logical_bytes);
-                        self.deleted_allocated = self
-                            .deleted_allocated
+                        summary.deleted += 1;
+                        summary.deleted_logical_bytes = summary
+                            .deleted_logical_bytes
+                            .saturating_add(outcome.logical_bytes);
+                        summary.deleted_allocated_bytes = summary
+                            .deleted_allocated_bytes
                             .saturating_add(outcome.allocated_bytes);
                     }
-                    Outcome::Skipped => self.skipped += 1,
-                    Outcome::Failed => self.failed += 1,
+                    Outcome::Skipped => summary.skipped += 1,
+                    Outcome::Failed => summary.failed += 1,
                     Outcome::WouldDelete => return Err(JournalProblem::InvalidRecord),
+                }
+                if outcome.reason == Some(OutcomeReason::DeleteUncertain) {
+                    summary.uncertain.push(UncertainItem {
+                        candidate_id: outcome.candidate_id.clone(),
+                        name: outcome.name.clone(),
+                        identity: Some(identity.clone()),
+                        reason: UncertainReason::DeleteUncertain,
+                    });
                 }
                 self.answered.insert(outcome.candidate_id);
                 self.pending = None;
-                self.outcomes += 1;
+                summary.outcomes += 1;
+                Ok(())
+            }
+            Stored::Skip {
+                index,
+                candidate_id,
+                name,
+                reason,
+                blocked,
+                production_blocked,
+                ..
+            } => {
+                if self.mode != Some(ExecutionMode::Production) {
+                    return Err(JournalProblem::InvalidRecord);
+                }
+                if self.pending.is_some() {
+                    return Err(JournalProblem::IntentWithoutOutcome);
+                }
+                let valid = !candidate_id.is_empty()
+                    && candidate_id.len() <= MAX_ID_LEN
+                    && !name.is_empty()
+                    && name.chars().count() <= MAX_NAME_CHARS
+                    && skippable(reason)
+                    && production_blocked.is_some()
+                        == (reason == OutcomeReason::ProductionRejected);
+                if !valid {
+                    return Err(JournalProblem::InvalidRecord);
+                }
+                if self.seen.contains(&candidate_id) {
+                    return Err(JournalProblem::DuplicateOperation);
+                }
+                if index >= files || index < self.next_index {
+                    return Err(JournalProblem::OutOfOrder);
+                }
+                self.next_index = index + 1;
+                self.seen.insert(candidate_id.clone());
+                self.answered.insert(candidate_id.clone());
+                self.summary.skipped += 1;
+                self.summary.rejections.push(RejectedItem {
+                    candidate_id,
+                    name,
+                    reason,
+                    blocked,
+                    production_blocked,
+                });
                 Ok(())
             }
             Stored::Finish {
+                state,
+                finished_at,
                 deleted,
                 skipped,
                 failed,
                 deleted_logical_bytes,
                 deleted_allocated_bytes,
-                ..
+                free_space_before,
+                free_space_after,
             } => {
                 if self.pending.is_some() {
                     return Err(JournalProblem::IntentWithoutOutcome);
                 }
+                let summary = &mut self.summary;
                 let total = u64::from(deleted) + u64::from(skipped) + u64::from(failed);
-                let consistent = deleted == self.deleted
-                    && failed == self.failed
-                    && skipped >= self.skipped
+                let consistent = deleted == summary.deleted
+                    && failed == summary.failed
+                    && skipped >= summary.skipped
                     && total == u64::from(files)
-                    && deleted_logical_bytes == self.deleted_logical
-                    && deleted_allocated_bytes == self.deleted_allocated;
+                    && deleted_logical_bytes == summary.deleted_logical_bytes
+                    && deleted_allocated_bytes == summary.deleted_allocated_bytes;
                 if !consistent {
                     return Err(JournalProblem::CountMismatch);
                 }
-                self.finished = true;
+                // Items never reached are skipped in `finish` only.
+                summary.skipped = skipped;
+                summary.terminal = Some(state);
+                summary.finished_at = Some(finished_at);
+                summary.free_space_before = free_space_before;
+                summary.free_space_after = free_space_after;
                 Ok(())
             }
         }

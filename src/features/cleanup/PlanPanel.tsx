@@ -98,9 +98,15 @@ function SimulationResult({ execution }: { execution: ExecutionStatus }) {
     return <p className="mt-3 text-sm text-ember">{t.failedWithoutReport}</p>;
   }
   const skipped = report.items.filter((item) => item.outcome !== "wouldDelete");
+  const verdicts = report.items.flatMap((item) =>
+    item.production ? [{ name: item.name, verdict: item.production }] : [],
+  );
+  const satisfied = verdicts.filter(({ verdict }) => verdict.ruleSatisfied).length;
+  const failing = verdicts.filter(({ verdict }) => !verdict.ruleSatisfied && verdict.blocked);
   return (
     <div className="mt-3">
       <p className="text-sm font-medium text-aurora">{t.nothingDeleted}</p>
+      <p className="mt-1 text-sm text-mist">{t.limits}</p>
       <p className="mt-2 text-base text-frost">
         {[
           t.wouldDelete(report.totals.wouldDelete),
@@ -121,6 +127,25 @@ function SimulationResult({ execution }: { execution: ExecutionStatus }) {
               </li>
             ))}
           </ul>
+        </div>
+      ) : null}
+      {verdicts.length > 0 ? (
+        <div className="mt-3">
+          <h3 className="text-sm font-medium text-frost">{t.production.title}</h3>
+          {satisfied > 0 ? (
+            <p className="mt-1 text-sm text-mist">{t.production.satisfied(satisfied)}</p>
+          ) : null}
+          {failing.length > 0 ? (
+            <ul className="mt-1 max-h-48 overflow-y-auto text-sm text-frost">
+              {failing.map(({ name, verdict }) =>
+                verdict.blocked ? (
+                  <li key={name}>
+                    {t.production.blockedLine(name, t.production.block[verdict.blocked])}
+                  </li>
+                ) : null,
+              )}
+            </ul>
+          ) : null}
         </div>
       ) : null}
     </div>

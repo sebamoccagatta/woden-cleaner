@@ -413,6 +413,33 @@ export const es = {
         failed: "La simulación falló",
       },
       nothingDeleted: "Es una simulación: no se eliminó ningún archivo.",
+      limits:
+        "La simulación verifica cada archivo en este momento: no garantiza que sigan disponibles ni detecta todos los que otro programa pueda estar usando cuando se limpie.",
+      production: {
+        title: "Regla estricta de producción",
+        satisfied: (count: number) =>
+          count === 1
+            ? "1 archivo cumple la regla estricta, pero la eliminación real no está habilitada."
+            : `${count} archivos cumplen la regla estricta, pero la eliminación real no está habilitada.`,
+        blockedLine: (name: string, reason: string) => `${name}: ${reason}`,
+        block: {
+          categoryNotEnabled: "la eliminación real no está habilitada para esta categoría",
+          outsideRuleScope: "está fuera de la carpeta exacta que la regla permite",
+          nameNotAuthorized: "su nombre no está en la lista cerrada de la regla",
+          identityChanged: "ya no es el mismo archivo",
+          hardLinked: "tiene otros vínculos físicos",
+          attributesNotAllowed: "tiene atributos que la regla no admite",
+          unknownMetadata: "no se pudieron confirmar su tamaño, atributos o antigüedad",
+          tooRecent: "tiene menos de 7 días",
+          tooLarge: "supera el tamaño máximo de la regla",
+          rootUnverified: "no se pudo verificar la carpeta",
+          rootIdentityMismatch: "la carpeta no es la misma que se verificó al preparar el plan",
+          unsupportedVolume: "no está en un disco local NTFS",
+          headerUnreadable: "no se pudo leer su encabezado",
+          headerTruncated: "su encabezado está incompleto",
+          formatNotRecognized: "su formato no es el de una caché de miniaturas conocida",
+        },
+      },
       wouldDelete: (count: number) =>
         count === 1 ? "1 archivo se eliminaría" : `${count} archivos se eliminarían`,
       skipped: (count: number) =>
@@ -440,6 +467,10 @@ export const es = {
         unverifiable: "No pudo verificarse.",
         outsideFixture: "Fuera del entorno de prueba autorizado.",
         journalUnavailable: "No se pudo escribir el registro de la operación.",
+        permitMismatch: "No forma parte de la autorización de esta ejecución.",
+        productionRejected: "La regla estricta de eliminación no lo autoriza.",
+        startExpired: "Venció el plazo para iniciar la operación.",
+        workerUnavailable: "No se pudo iniciar la operación.",
         deleteRefused: "El sistema rechazó la eliminación.",
         deleteUncertain:
           "Cambió mientras estaba marcado y la marca no pudo retirarse: puede haberse eliminado.",
@@ -465,7 +496,127 @@ export const es = {
       } as Record<string, string>,
     },
   },
+  historyPage: {
+    listLabel: "Limpiezas registradas",
+    loading: "Leyendo el historial…",
+    error: "No se pudo leer el historial.",
+    retry: "Reintentar",
+    refresh: "Actualizar",
+    readOnly:
+      "El historial solo lee los registros guardados en este equipo: nunca reintenta, repara ni elimina nada.",
+    emptyTitle: "Todavía no hay limpiezas registradas",
+    emptyDescription:
+      "Las simulaciones no se registran. Cuando la eliminación real esté habilitada, cada limpieza quedará anotada acá con su resultado real.",
+    incomplete: "Se alcanzó un límite de lectura: puede haber registros que no se muestran.",
+    storage: {
+      title: "No se pueden registrar nuevas limpiezas",
+      description:
+        "Hasta resolverlo no se iniciará ninguna limpieza real. Los registros existentes no se borran automáticamente.",
+      problem: {
+        unavailable: "La carpeta del historial no se pudo abrir o verificar.",
+        tooManyRecords: "Se alcanzó la cantidad máxima de registros.",
+        storageFull: "Los registros alcanzaron el espacio máximo reservado.",
+        lowDiskSpace: "Queda poco espacio libre en el disco.",
+      },
+    },
+    acknowledgements: {
+      limitReached:
+        "No se pueden guardar más avisos revisados. Los avisos nuevos seguirán visibles; los registros de limpieza no se ven afectados.",
+      unavailable:
+        "No se pudieron leer las marcas de revisión: todas las limpiezas se muestran como no revisadas y no se pueden guardar revisiones nuevas.",
+    },
+    status: {
+      activityUnknown: "Actividad desconocida",
+      corrupt: "Registro dañado",
+      uncertain: "Resultado incierto",
+      interrupted: "Interrumpida",
+      failed: "Falló",
+      cancelled: "Cancelada",
+      completed: "Completada",
+    },
+    availability: {
+      blocked: "El registro está bloqueado; no se puede determinar su actividad.",
+      unavailable: "El registro no está disponible para lectura.",
+      notInspected: "El contenido del registro no se leyó ni se revisó.",
+    },
+    notAcknowledgeable:
+      "Podrás marcarlo como revisado cuando su contenido pueda leerse y revisarse.",
+    statusHint: {
+      activityUnknown:
+        "El registro está en uso pero no se pudo confirmar quién lo usa: el estado es incierto.",
+      corrupt: "El registro no se pudo validar: su contenido no es confiable.",
+      uncertain: "Hay operaciones cuyo resultado se desconoce. Nunca se reintentan.",
+      interrupted: "Terminó sin cerrarse (cierre inesperado o corte de energía).",
+      failed: "",
+      cancelled: "",
+      completed: "",
+    },
+    terminal: (state: string) => `Estado registrado: ${state}`,
+    terminalState: {
+      completed: "completada",
+      cancelled: "cancelada",
+      failed: "fallida",
+    },
+    startedAt: (date: string, time: string) => `${date} · ${time}`,
+    noDate: "Fecha desconocida",
+    files: (count: number) =>
+      count === 1 ? "1 archivo en el plan" : `${count} archivos en el plan`,
+    counts: (deleted: string, skipped: string, failed: string) =>
+      `Eliminados ${deleted} · Omitidos ${skipped} · Fallidos ${failed}`,
+    estimated: (bytes: string) => `Estimado antes de actuar: ${bytes} en disco`,
+    observed: (bytes: string) => `Registrado como eliminado: ${bytes} en disco`,
+    freeSpace: (before: string, after: string) =>
+      `Espacio libre observado: ${before} antes, ${after} después`,
+    sizesNote:
+      "La estimación y el tamaño registrado no son espacio medido: el espacio libre observado depende también de otros programas.",
+    uncertainTitle: "Operaciones con resultado incierto",
+    rejectionsTitle: "Archivos omitidos antes de actuar",
+    uncertainReason: {
+      noOutcome: "Se registró la intención pero no el resultado.",
+      deleteUncertain: "Cambió mientras estaba marcado: puede haberse eliminado.",
+    },
+    problem: (text: string) => `Problema del registro: ${text}`,
+    problemText: {
+      unfinished: "no se registró el cierre",
+      unreadable: "no se pudo leer",
+      tooLarge: "supera el tamaño máximo",
+      linked: "el archivo tiene más de un nombre",
+      truncated: "la última línea está cortada",
+      invalidRecord: "contiene una línea inválida",
+      empty:
+        "el registro está vacío: no es posible determinar el resultado de la limpieza (su contenido pudo haberse perdido)",
+      missingBegin: "falta el inicio",
+      duplicateBegin: "el inicio está repetido",
+      planMismatch: "corresponde a otro plan",
+      outOfOrder: "las operaciones están fuera de orden",
+      duplicateOperation: "una operación está repetida",
+      outcomeWithoutIntent: "un resultado no corresponde a ninguna operación",
+      intentWithoutOutcome: "una operación quedó sin resultado",
+      countMismatch: "los totales no coinciden con las operaciones",
+      recordAfterFinish: "hay datos después del cierre",
+    } as Record<string, string>,
+    acknowledge: "Marcar como revisado",
+    acknowledging: "Guardando…",
+    acknowledged: "Revisado",
+    acknowledgeError: "No se pudo guardar la revisión.",
+    reference: (id: string) => `Referencia: ${id}`,
+    range: (from: number, to: number, total: number) => `${from}–${to} de ${total}`,
+    previous: "Anterior",
+    next: "Siguiente",
+    pagination: "Paginación del historial",
+  },
   dashboard: {
+    historyNotice: {
+      attention: (count: number) =>
+        count === 1
+          ? "1 limpieza registrada necesita tu revisión."
+          : `${count} limpiezas registradas necesitan tu revisión.`,
+      unavailable: "No se pudo consultar el historial: el estado de las limpiezas es desconocido.",
+      incomplete:
+        "La consulta del historial está incompleta; puede haber registros pendientes de revisión.",
+      storage: "No se pueden registrar nuevas limpiezas.",
+      open: "Ver historial",
+    },
     engine: {
       label: "Motor de análisis",
       ready: "Listo",

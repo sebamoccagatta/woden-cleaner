@@ -18,6 +18,10 @@ vi.mock("../scan/service", () => ({
   fetchScanSummary: vi.fn(),
   fetchScanCandidates: vi.fn(),
 }));
+vi.mock("../history/service", () => ({
+  fetchCleanupHistory: vi.fn().mockRejectedValue(new Error("not in tests")),
+  acknowledgeCleanupRun: vi.fn(),
+}));
 const fetchMock = vi.mocked(fetchSystemOverview);
 const scan = vi.mocked(scanService);
 

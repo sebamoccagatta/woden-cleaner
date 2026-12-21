@@ -1,4 +1,5 @@
 import type { ExecutionStatus, PlanPreview } from "./cleanup";
+import type { HistoryPage } from "./history";
 import type {
   CandidatePage,
   CandidateSort,
@@ -74,6 +75,16 @@ export interface CommandMap {
   get_cleanup_execution: { args: { planId: string }; result: ExecutionStatus };
   /** Cooperative; nothing already handled is rolled back. */
   cancel_cleanup: { args: { planId: string }; result: ExecutionStatus };
+  /**
+   * One page (newest first) of the read-only summaries of past real
+   * executions. Reading never creates, repairs or deletes anything.
+   */
+  get_cleanup_history: { args: { page: number }; result: HistoryPage };
+  /**
+   * Hides a run that needs attention from the notices. Stored apart from the
+   * run's record, which is never modified. Takes a run id, never a path.
+   */
+  acknowledge_cleanup_run: { args: { planId: string }; result: null };
 }
 
 export type CommandName = keyof CommandMap & string;

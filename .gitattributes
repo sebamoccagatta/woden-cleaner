@@ -1,0 +1,9 @@
+# Line endings: the repository stores LF, the same as Prettier's
+# `endOfLine: "lf"`. Checkouts get LF on every platform regardless of the
+# local `core.autocrlf`, so unchanged files are no longer listed as modified.
+* text=auto eol=lf
+
+# Binary assets: never converted.
+*.png binary
+*.ico binary
+*.icns binary

@@ -15,6 +15,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(scans)
         .manage(cleanups)
+        .manage(platform::windows::JournalStore::new())
         .invoke_handler(tauri::generate_handler![
             commands::system::get_system_overview,
             commands::scan::start_scan,
@@ -28,6 +29,8 @@ pub fn run() {
             commands::cleanup::simulate_cleanup,
             commands::cleanup::get_cleanup_execution,
             commands::cleanup::cancel_cleanup,
+            commands::cleanup::get_cleanup_history,
+            commands::cleanup::acknowledge_cleanup_run,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

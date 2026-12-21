@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { CleanupPage } from "../features/cleanup/CleanupPage";
 import { CleanupProvider } from "../features/cleanup/CleanupProvider";
 import { DashboardPage } from "../features/dashboard/DashboardPage";
+import { HistoryPage } from "../features/history/HistoryPage";
 import { ScanProvider } from "../features/scan";
 import { StoragePage } from "../features/storage/StoragePage";
 import { SystemOverviewProvider } from "../features/system-overview";
@@ -14,9 +15,17 @@ import { SectionPlaceholder } from "./SectionPlaceholder";
 const MAIN_ID = "main-content";
 
 function SectionView({ id, onNavigate }: { id: SectionId; onNavigate: (id: SectionId) => void }) {
-  if (id === "home") return <DashboardPage onReview={() => onNavigate("cleanup")} />;
+  if (id === "home") {
+    return (
+      <DashboardPage
+        onReview={() => onNavigate("cleanup")}
+        onOpenHistory={() => onNavigate("history")}
+      />
+    );
+  }
   if (id === "cleanup") return <CleanupPage />;
   if (id === "storage") return <StoragePage />;
+  if (id === "history") return <HistoryPage />;
   return <SectionPlaceholder id={id} />;
 }
 

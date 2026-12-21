@@ -90,7 +90,8 @@ export interface PlanPreview {
   categories: PlanCategoryTotal[];
 }
 
-export type ExecutionMode = "simulation" | "fixtureDeletion";
+/** `production` exists in the contract only: no command can start one. */
+export type ExecutionMode = "simulation" | "fixtureDeletion" | "production";
 
 export type RunState = "running" | "cancelling" | "completed" | "cancelled" | "failed";
 
@@ -113,8 +114,41 @@ export type OutcomeReason =
   | "unverifiable"
   | "outsideFixture"
   | "journalUnavailable"
+  | "permitMismatch"
+  | "productionRejected"
+  | "startExpired"
+  | "workerUnavailable"
   | "deleteRefused"
   | "deleteUncertain";
+
+/** Why the strict production rule would not delete a file. Stable codes. */
+export type ProductionBlock =
+  | "categoryNotEnabled"
+  | "outsideRuleScope"
+  | "nameNotAuthorized"
+  | "identityChanged"
+  | "hardLinked"
+  | "attributesNotAllowed"
+  | "unknownMetadata"
+  | "tooRecent"
+  | "tooLarge"
+  | "rootUnverified"
+  | "rootIdentityMismatch"
+  | "unsupportedVolume"
+  | "headerUnreadable"
+  | "headerTruncated"
+  | "formatNotRecognized";
+
+/**
+ * What the strict production rule says about a simulated file. Information
+ * only: it never changes the outcome and authorizes nothing.
+ */
+export interface ProductionVerdict {
+  ruleSatisfied: boolean;
+  blocked: ProductionBlock | null;
+  /** Always `false`: no category is enabled for real deletion. */
+  available: boolean;
+}
 
 export interface ItemOutcome {
   candidateId: string;
@@ -125,6 +159,8 @@ export interface ItemOutcome {
   blocked: BlockReason | null;
   logicalBytes: number;
   allocatedBytes: number;
+  /** Simulations of locations with a strict production rule only. */
+  production?: ProductionVerdict;
 }
 
 export interface ExecutionTotals {
