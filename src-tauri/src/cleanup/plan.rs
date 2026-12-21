@@ -72,6 +72,9 @@ pub struct PlanItem {
     pub allocated_bytes: u64,
     pub times: FileTimes,
     pub attributes: u32,
+    /// Identity of the root folder when the plan was built, for locations
+    /// with a strict production rule. `None` if it could not be read.
+    pub root_identity: Option<FileIdentity>,
 }
 
 impl PlanItem {
@@ -91,6 +94,7 @@ impl PlanItem {
             allocated_bytes: found.allocated_bytes?,
             times: found.times,
             attributes: found.attributes?,
+            root_identity: None,
         })
     }
 }

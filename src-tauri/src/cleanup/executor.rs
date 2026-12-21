@@ -16,21 +16,36 @@
 //! `intent` record is durable: from
 //! there it runs to its end and is reported; nothing is rolled back.
 //!
-//! `Mode::Simulate` performs all of that with attribute-only handles and
-//! reports what would happen. `Mode::Delete` needs a `DestructivePermit`,
-//! which only test builds can create; the production binary can only
-//! simulate.
+//! `Mode::Simulate` performs all of that with handles that share everything
+//! and reports what would happen. For locations with a strict production
+//! rule it also reads the file's header through the same handle and attaches
+//! that rule's verdict as information (it never changes the outcome). A
+//! simulation cannot guarantee exclusive access nor predict every file in
+//! use.
+//!
+//! `Mode::Delete` needs a `DestructivePermit`. With a production permit the
+//! run must belong to the permit's plan (checked before `begin`) and its
+//! first operation must be authorized before the start deadline (decided
+//! with cancellation in `Cancellation::authorize_start`, after that
+//! operation's `intent` is durable), and every file must also be admitted by the
+//! permit (its position, once, with the recorded identity), be opened with
+//! `Access::DeleteWithHeader`, sit under the permit's root (identity checked
+//! from the held root handle) and pass the strict production rule, header
+//! read through the very handle that may delete it, and the permit's grant
+//! authorized again. Anything else is skipped with its reason. The normal
+//! binary cannot build any permit, so it can only simulate.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use super::journal::{Journal, Record};
+use super::journal::{Journal, Record, RecordedIdentity};
 use super::plan::{Plan, PlanItem};
 use super::policy::{self, BlockReason, Facts};
 use super::port::TargetRequest;
 use super::port::{Access, CleanupPlatform, DeleteError, DestructivePermit, Observed};
+use super::production::{self, ProductionBlock, ProductionVerdict, ThumbnailFacts};
 use crate::safety::{AttributeVerdict, classify_file, is_within, join, same_path};
 use crate::safety::{validate_component, validate_root};
 use crate::scanner::{CategoryId, Eligibility, FileTimes, FsError, safe_bytes};
@@ -45,6 +60,10 @@ pub enum ExecutionMode {
     Simulation,
     /// Real deletion inside a test fixture (test builds only).
     FixtureDeletion,
+    /// Real deletion under a production permit. Unreachable in the normal
+    /// binary (no permit can be built); exercised in tests with a fixture
+    /// grant.
+    Production,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +115,17 @@ pub enum OutcomeReason {
     /// The file was marked, a change showed up and the mark could not be
     /// withdrawn: it may have been deleted.
     DeleteUncertain,
+    /// Not the position, candidate or identity the production permit
+    /// recorded, or the run does not belong to the permit's plan.
+    PermitMismatch,
+    /// The strict production rule, the permit's root or its grant refused
+    /// the file (see `production`).
+    ProductionRejected,
+    /// The deadline to start passed before the first operation was
+    /// authorized: that file and the rest were never acted on.
+    StartExpired,
+    /// The worker could not be started after the plan was consumed.
+    WorkerUnavailable,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -109,6 +139,11 @@ pub struct ItemOutcome {
     pub blocked: Option<BlockReason>,
     pub logical_bytes: u64,
     pub allocated_bytes: u64,
+    /// For locations with a strict production rule: what that rule says.
+    /// In a simulation it is information only and never changes `outcome`;
+    /// in a production run a refusal skips the file (`productionRejected`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub production: Option<ProductionVerdict>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -205,13 +240,28 @@ impl Cancellation {
     }
 
     /// Linearization point for starting one operation. No I/O occurs under
-    /// this lock. A successful authorization precedes any later request;
-    /// an accepted request prevents every subsequent authorization.
-    fn authorize_start(&self) -> bool {
-        matches!(
-            *self.state.lock().unwrap_or_else(PoisonError::into_inner),
-            CancelState::Open
-        )
+    /// this lock: only the state and, while `deadline` applies, a read of the
+    /// monotonic clock. A successful authorization precedes any later
+    /// request; an accepted request prevents every subsequent authorization.
+    ///
+    /// `deadline` is the start deadline of a production run that has not
+    /// authorized any operation yet (`None` afterwards and outside
+    /// production). When both conditions forbid the start, cancellation
+    /// takes precedence: an accepted request always ends the run as
+    /// `Cancelled` (C-01).
+    fn authorize_start(
+        &self,
+        deadline: Option<std::time::Instant>,
+        now: &dyn Fn() -> std::time::Instant,
+    ) -> Result<(), OutcomeReason> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !matches!(*state, CancelState::Open) {
+            return Err(OutcomeReason::Cancelled);
+        }
+        if deadline.is_some_and(|deadline| now() >= deadline) {
+            return Err(OutcomeReason::StartExpired);
+        }
+        Ok(())
     }
 
     /// Settles the execution: later requests are refused. Returns whether a
@@ -237,9 +287,133 @@ pub struct Controls<'a> {
     pub processed: &'a AtomicU32,
     /// Milliseconds since the Unix epoch.
     pub clock_ms: &'a (dyn Fn() -> u64 + Sync),
+    /// Monotonic clock the start deadline is measured with (the permit's
+    /// deadline comes from the same clock). Controlled in tests.
+    pub monotonic: &'a (dyn Fn() -> std::time::Instant + Sync),
 }
 
-/// Runs a consumed plan. The caller holds the file-system gate.
+fn new_report(plan: &Plan, mode: ExecutionMode, started_at: u64) -> ExecutionReport {
+    ExecutionReport {
+        plan_id: plan.id.clone(),
+        scan_session_id: plan.session_id.clone(),
+        mode,
+        state: ExecutionState::Completed,
+        started_at,
+        finished_at: 0,
+        items: Vec::with_capacity(plan.items.len()),
+        totals: ExecutionTotals {
+            selected: u32::try_from(plan.items.len()).unwrap_or(u32::MAX),
+            ..ExecutionTotals::default()
+        },
+        failure: None,
+        journal_complete: true,
+    }
+}
+
+/// A consumed plan that never started acting (deadline passed, record not
+/// created, worker not started): every item skipped for `reason`, nothing
+/// recorded, the cancellation closed. Nothing was deleted.
+pub fn not_started(
+    plan: &Plan,
+    mode: ExecutionMode,
+    reason: OutcomeReason,
+    controls: &Controls<'_>,
+) -> ExecutionReport {
+    controls.cancel.close();
+    let report = new_report(plan, mode, (controls.clock_ms)());
+    stop_all(report, plan, 0, reason, controls.clock_ms)
+}
+
+/// Upper bound, in bytes, of the record a real execution of `plan` writes:
+/// `begin`, one `intent` and one `outcome` per item (with every optional
+/// field at its longest) and `finish`. Compared with the record cap before a
+/// plan is consumed, so a run never stops for lack of room in its record.
+pub fn journal_bound(plan: &Plan) -> u64 {
+    // Enum names, booleans and numbers an `outcome` may carry beyond what is
+    // measured below (reason, blocked, production verdict, sizes): every
+    // serialized variant name is under 32 bytes.
+    const OUTCOME_MARGIN: u64 = 512;
+    const FIXED_MARGIN: u64 = 4096;
+    let max_identity = RecordedIdentity {
+        volume_serial: u64::MAX,
+        file_id: "f".repeat(32),
+    };
+    let begin = super::journal::encode(&Record::Begin {
+        plan_id: &plan.id,
+        scan_session_id: &plan.session_id,
+        mode: ExecutionMode::FixtureDeletion,
+        started_at: u64::MAX,
+        files: u32::MAX,
+        estimated_logical_bytes: u64::MAX,
+        estimated_allocated_bytes: u64::MAX,
+    })
+    .map_or(FIXED_MARGIN, |line| line.len() as u64);
+    let finish = super::journal::encode(&Record::Finish {
+        state: ExecutionState::Completed,
+        finished_at: u64::MAX,
+        deleted: u32::MAX,
+        skipped: u32::MAX,
+        failed: u32::MAX,
+        deleted_logical_bytes: u64::MAX,
+        deleted_allocated_bytes: u64::MAX,
+        free_space_before: Some(u64::MAX),
+        free_space_after: Some(u64::MAX),
+    })
+    .map_or(FIXED_MARGIN, |line| line.len() as u64);
+    let items: u64 = plan
+        .items
+        .iter()
+        .map(|item| {
+            let intent = super::journal::encode(&Record::Intent {
+                index: u32::MAX,
+                candidate_id: &item.candidate_id,
+                name: &item.name,
+                identity: max_identity.clone(),
+            })
+            .map_or(u64::MAX / 2, |line| line.len() as u64);
+            // The longest reason name stands for every other one an
+            // `outcome` may carry (`cancelled`, `startExpired`...).
+            let outcome = ItemOutcome {
+                candidate_id: item.candidate_id.clone(),
+                name: item.name.clone(),
+                category: item.category,
+                outcome: Outcome::Skipped,
+                reason: Some(OutcomeReason::ProductionRejected),
+                blocked: Some(BlockReason::UnknownMetadata),
+                logical_bytes: u64::MAX,
+                allocated_bytes: u64::MAX,
+                production: None,
+            };
+            let outcome = super::journal::encode(&Record::Outcome {
+                index: u32::MAX,
+                outcome: &outcome,
+            })
+            .map_or(u64::MAX / 2, |line| line.len() as u64);
+            // A file gets either a `skip` or an `intent` and its `outcome`.
+            let skip = super::journal::encode(&Record::Skip {
+                index: u32::MAX,
+                candidate_id: &item.candidate_id,
+                name: &item.name,
+                category: item.category,
+                reason: OutcomeReason::ProductionRejected,
+                blocked: Some(BlockReason::UnknownMetadata),
+                production_blocked: Some(ProductionBlock::FormatNotRecognized),
+            })
+            .map_or(u64::MAX / 2, |line| line.len() as u64);
+            intent
+                .saturating_add(outcome)
+                .max(skip)
+                .saturating_add(OUTCOME_MARGIN)
+        })
+        .fold(0, u64::saturating_add);
+    items
+        .saturating_add(begin)
+        .saturating_add(finish)
+        .saturating_add(FIXED_MARGIN)
+}
+
+/// Runs a consumed plan. The caller holds the file-system gate (and, for a
+/// production permit, the journal's instance lock).
 pub fn execute<P: CleanupPlatform>(
     platform: &P,
     plan: &Plan,
@@ -249,25 +423,39 @@ pub fn execute<P: CleanupPlatform>(
     let cancel = controls.cancel;
     let clock_ms = controls.clock_ms;
     let simulating = matches!(mode, Mode::Simulate);
-    let mut report = ExecutionReport {
-        plan_id: plan.id.clone(),
-        scan_session_id: plan.session_id.clone(),
-        mode: if simulating {
-            ExecutionMode::Simulation
-        } else {
-            ExecutionMode::FixtureDeletion
-        },
-        state: ExecutionState::Completed,
-        started_at: clock_ms(),
-        finished_at: 0,
-        items: Vec::with_capacity(plan.items.len()),
-        totals: ExecutionTotals {
-            selected: u32::try_from(plan.items.len()).unwrap_or(u32::MAX),
-            ..ExecutionTotals::default()
-        },
-        failure: None,
-        journal_complete: true,
+    // Copied out of `mode`, which is borrowed mutably for the journal below.
+    let production_permit = match &mode {
+        Mode::Delete { permit, .. } if permit.is_production() => Some(*permit),
+        _ => None,
     };
+    let execution_mode = if simulating {
+        ExecutionMode::Simulation
+    } else if production_permit.is_some() {
+        ExecutionMode::Production
+    } else {
+        ExecutionMode::FixtureDeletion
+    };
+    let mut report = new_report(plan, execution_mode, clock_ms());
+
+    if let Some(permit) = production_permit {
+        // The start deadline covers everything up to the authorization of
+        // the first destructive operation. That authorization decides it
+        // (`Cancellation::authorize_start`, together with cancellation);
+        // the checks here (before `begin`, nothing recorded), right after
+        // `begin` and before the first `intent` only stop earlier. Once an
+        // operation was authorized it no longer applies.
+        let refusal = if !permit.binds(plan) {
+            Some(OutcomeReason::PermitMismatch)
+        } else if permit.start_expired((controls.monotonic)()) {
+            Some(OutcomeReason::StartExpired)
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            cancel.close();
+            return stop_all(report, plan, 0, reason, clock_ms);
+        }
+    }
 
     if let Mode::Delete { journal, .. } = &mut mode {
         let begin = Record::Begin {
@@ -287,8 +475,14 @@ pub fn execute<P: CleanupPlatform>(
             .items
             .first()
             .and_then(|item| platform.free_space(&item.root));
+        if let Some(reason) = start_expired(production_permit, controls) {
+            return expired(report, plan, 0, reason, &mut mode, platform, controls);
+        }
     }
 
+    // Whether an operation of this run was authorized: from then on the start
+    // deadline no longer applies.
+    let mut started = false;
     for (index, item) in plan.items.iter().enumerate() {
         controls
             .processed
@@ -296,59 +490,113 @@ pub fn execute<P: CleanupPlatform>(
         if cancel.is_requested() {
             return cancelled(report, plan, index, &mut mode, platform, controls);
         }
-        let access = if simulating {
-            Access::Inspect
-        } else {
+        let assess_production = simulating && production::has_production_rule(item.location);
+        let access = if production_permit.is_some() {
+            Access::DeleteWithHeader
+        } else if !simulating {
             Access::Delete
+        } else if assess_production {
+            Access::InspectHeader
+        } else {
+            Access::Inspect
         };
-        if let Mode::Delete { permit, .. } = &mode
-            && !permit.allows(&item.path)
+        if let Some(permit) = production_permit
+            && !permit.admit(index, item)
         {
             push(
                 &mut report,
                 item,
                 Outcome::Skipped,
-                Some(OutcomeReason::OutsideFixture),
+                Some(OutcomeReason::PermitMismatch),
                 None,
             );
+            if !record_skip(&mut mode, production_permit.is_some(), index, &report) {
+                return journal_lost(report, plan, index + 1, &mut mode, platform, controls);
+            }
             continue;
         }
-        let checked = revalidate(platform, item, access).and_then(|target| {
-            // Last read through the same handle right before acting. It
-            // narrows the window, it does not freeze the metadata.
-            let seen = platform
-                .observe(&target)
-                .map_err(|error| (open_reason(error), None))?;
-            check_observed(platform, item, &seen)?;
-            Ok(target)
-        });
+        if let Mode::Delete { permit, .. } = &mode
+            && !permit.allows(&item.path)
+        {
+            let reason = if permit.is_production() {
+                OutcomeReason::PermitMismatch
+            } else {
+                OutcomeReason::OutsideFixture
+            };
+            push(&mut report, item, Outcome::Skipped, Some(reason), None);
+            if !record_skip(&mut mode, production_permit.is_some(), index, &report) {
+                return journal_lost(report, plan, index + 1, &mut mode, platform, controls);
+            }
+            continue;
+        }
+        let checked = revalidate(platform, item, access)
+            .and_then(|target| {
+                // Last read through the same handle right before acting. It
+                // narrows the window, it does not freeze the metadata.
+                let seen = platform
+                    .observe(&target)
+                    .map_err(|error| (open_reason(error), None))?;
+                check_observed(platform, item, &seen)?;
+                Ok((target, seen))
+            })
+            .map_err(|(reason, blocked)| (reason, blocked, None))
+            .and_then(|(target, seen)| match production_permit {
+                Some(permit) => match production_gate(platform, item, &target, &seen, permit) {
+                    Ok(verdict) => Ok((target, seen, Some(verdict))),
+                    Err(verdict) => Err((OutcomeReason::ProductionRejected, None, Some(verdict))),
+                },
+                None => Ok((target, seen, None)),
+            });
         // The open may have blocked: an accepted cancellation wins over
         // whatever it returned, and nothing starts for this file.
         if cancel.is_requested() {
             drop(checked);
             return cancelled(report, plan, index, &mut mode, platform, controls);
         }
-        let target = match checked {
-            Ok(target) => target,
-            Err((reason, blocked)) => {
+        let (target, seen, verdict) = match checked {
+            Ok(checked) => checked,
+            Err((reason, blocked, verdict)) => {
                 push(&mut report, item, Outcome::Skipped, Some(reason), blocked);
+                if let Some(last) = report.items.last_mut() {
+                    last.production = verdict;
+                }
+                if !record_skip(&mut mode, production_permit.is_some(), index, &report) {
+                    return journal_lost(report, plan, index + 1, &mut mode, platform, controls);
+                }
                 continue;
             }
         };
+        // Early stop before the first `intent` (saves writing it). Not the
+        // decision: the deadline may still pass while the `intent` is
+        // persisted, and `authorize_start` decides after it.
+        if !started && let Some(reason) = start_expired(production_permit, controls) {
+            drop(target);
+            return expired(report, plan, index, reason, &mut mode, platform, controls);
+        }
+        // The deadline applies only until the first authorization.
+        let deadline = production_permit
+            .filter(|_| !started)
+            .and_then(DestructivePermit::start_deadline);
         match &mut mode {
             Mode::Simulate => {
-                if !cancel.authorize_start() {
+                if cancel.authorize_start(None, controls.monotonic).is_err() {
                     drop(target);
                     return cancelled(report, plan, index, &mut mode, platform, controls);
                 }
+                let verdict = assess_production.then(|| assess(platform, item, &target, &seen));
                 drop(target);
                 push(&mut report, item, Outcome::WouldDelete, None, None);
+                if let Some(last) = report.items.last_mut() {
+                    last.production = verdict;
+                }
             }
             Mode::Delete { permit, journal } => {
                 // Durability precedes authorization; disk I/O never holds the cancellation lock.
                 let intent = Record::Intent {
                     index: u32::try_from(index).unwrap_or(u32::MAX),
                     candidate_id: &item.candidate_id,
+                    name: &item.name,
+                    identity: RecordedIdentity::of(&seen.identity),
                 };
                 if journal.write(&intent).is_err() {
                     drop(target);
@@ -366,15 +614,13 @@ pub fn execute<P: CleanupPlatform>(
                         clock_ms,
                     );
                 }
-                if !cancel.authorize_start() {
+                // Cancellation and the start deadline are decided here, in
+                // one synchronized step, after the `intent` is durable. A
+                // refused start never touched the file: its `outcome` says
+                // so (`skipped`), so the record holds no uncertainty.
+                if let Err(reason) = cancel.authorize_start(deadline, controls.monotonic) {
                     drop(target);
-                    push(
-                        &mut report,
-                        item,
-                        Outcome::Skipped,
-                        Some(OutcomeReason::Cancelled),
-                        None,
-                    );
+                    push(&mut report, item, Outcome::Skipped, Some(reason), None);
                     let recorded = report.items.last().is_some_and(|last| {
                         journal
                             .write(&Record::Outcome {
@@ -384,6 +630,8 @@ pub fn execute<P: CleanupPlatform>(
                             .is_ok()
                     });
                     if !recorded {
+                        // The `intent` stays unanswered in the record (read
+                        // back as uncertain): the run cannot prove more.
                         cancel.close();
                         report.state = ExecutionState::Failed;
                         report.failure = Some(OutcomeReason::JournalUnavailable);
@@ -392,14 +640,26 @@ pub fn execute<P: CleanupPlatform>(
                             report,
                             plan,
                             index + 1,
-                            OutcomeReason::Cancelled,
+                            reason,
                             &mut mode,
                             platform,
                             clock_ms,
                         );
                     }
-                    return cancelled(report, plan, index + 1, &mut mode, platform, controls);
+                    return match reason {
+                        OutcomeReason::StartExpired => expired(
+                            report,
+                            plan,
+                            index + 1,
+                            reason,
+                            &mut mode,
+                            platform,
+                            controls,
+                        ),
+                        _ => cancelled(report, plan, index + 1, &mut mode, platform, controls),
+                    };
                 }
+                started = true;
                 let verify = |seen: &Observed| still_unchanged(platform, item, seen);
                 let (outcome, reason) = match platform.delete(target, permit, &verify) {
                     Ok(()) => (Outcome::Deleted, None),
@@ -414,6 +674,9 @@ pub fn execute<P: CleanupPlatform>(
                     }
                 };
                 push(&mut report, item, outcome, reason, None);
+                if let Some(last) = report.items.last_mut() {
+                    last.production = verdict;
+                }
                 let recorded = report.items.last().is_some_and(|last| {
                     journal
                         .write(&Record::Outcome {
@@ -539,6 +802,92 @@ fn stop_all(
     report
 }
 
+/// `StartExpired` when a production permit's start deadline has passed.
+fn start_expired(
+    permit: Option<&DestructivePermit>,
+    controls: &Controls<'_>,
+) -> Option<OutcomeReason> {
+    permit
+        .filter(|permit| permit.start_expired((controls.monotonic)()))
+        .map(|_| OutcomeReason::StartExpired)
+}
+
+/// The start deadline passed after `begin` and before any operation was
+/// authorized: the remaining files are skipped and a valid `finish` is
+/// recorded. Nothing was deleted by this run.
+fn expired<P: CleanupPlatform>(
+    mut report: ExecutionReport,
+    plan: &Plan,
+    from: usize,
+    reason: OutcomeReason,
+    mode: &mut Mode<'_>,
+    platform: &P,
+    controls: &Controls<'_>,
+) -> ExecutionReport {
+    controls.cancel.close();
+    report.state = ExecutionState::Failed;
+    report.failure = Some(reason);
+    finish(
+        report,
+        plan,
+        from,
+        reason,
+        mode,
+        platform,
+        controls.clock_ms,
+    )
+}
+
+/// Production runs record why a file was refused before acting (`skip`).
+/// `false` when that record could not be written.
+fn record_skip(
+    mode: &mut Mode<'_>,
+    production: bool,
+    index: usize,
+    report: &ExecutionReport,
+) -> bool {
+    let (true, Mode::Delete { journal, .. }, Some(last)) = (production, mode, report.items.last())
+    else {
+        return true;
+    };
+    journal
+        .write(&Record::Skip {
+            index: u32::try_from(index).unwrap_or(u32::MAX),
+            candidate_id: &last.candidate_id,
+            name: &last.name,
+            category: last.category,
+            reason: last.reason.unwrap_or(OutcomeReason::PolicyRejected),
+            blocked: last.blocked,
+            production_blocked: last.production.and_then(|verdict| verdict.blocked),
+        })
+        .is_ok()
+}
+
+/// A record could not be written: stop before anything else, fail closed.
+/// The remaining files are skipped; no `finish` is attempted.
+fn journal_lost<P: CleanupPlatform>(
+    mut report: ExecutionReport,
+    plan: &Plan,
+    from: usize,
+    mode: &mut Mode<'_>,
+    platform: &P,
+    controls: &Controls<'_>,
+) -> ExecutionReport {
+    controls.cancel.close();
+    report.state = ExecutionState::Failed;
+    report.failure = Some(OutcomeReason::JournalUnavailable);
+    report.journal_complete = false;
+    finish(
+        report,
+        plan,
+        from,
+        OutcomeReason::JournalUnavailable,
+        mode,
+        platform,
+        controls.clock_ms,
+    )
+}
+
 fn push(
     report: &mut ExecutionReport,
     item: &PlanItem,
@@ -571,7 +920,86 @@ fn push(
         blocked,
         logical_bytes: safe_bytes(item.logical_bytes),
         allocated_bytes: safe_bytes(item.allocated_bytes),
+        production: None,
     });
+}
+
+/// The strict production rule on the file just revalidated, read through
+/// the same handle: its header (first `HEADER_LEN` bytes only) and its root.
+/// Information for the user; it authorizes nothing.
+fn assess<P: CleanupPlatform>(
+    platform: &P,
+    item: &PlanItem,
+    target: &P::Target,
+    seen: &Observed,
+) -> ProductionVerdict {
+    let mut header = [0u8; production::HEADER_LEN];
+    let read = platform.read_header(target, &mut header);
+    let facts = ThumbnailFacts {
+        location: item.location,
+        name: &item.name,
+        depth: item.depth,
+        identity_matches: seen.identity == item.identity,
+        links: seen.links,
+        attributes: seen.attributes,
+        logical_bytes: seen.logical_size,
+        allocated_bytes: seen.allocated_size,
+        age_days: age_days(seen.times, platform.now()),
+        recorded_root: item.root_identity,
+        root: platform.root_facts(target),
+        header: read.map(|len| &header[..len.min(header.len())]),
+    };
+    ProductionVerdict::new(
+        production::check_thumbnail(&facts),
+        production::authorize(item.location),
+    )
+}
+
+/// The production checks on a file just revalidated and held for deletion:
+/// the strict rule (header read through this same handle, root identity
+/// recorded in the plan), the permit's root and the permit's grant,
+/// authorized again. `Ok` only when all of them accept the file.
+fn production_gate<P: CleanupPlatform>(
+    platform: &P,
+    item: &PlanItem,
+    target: &P::Target,
+    seen: &Observed,
+    permit: &DestructivePermit,
+) -> Result<ProductionVerdict, ProductionVerdict> {
+    let mut header = [0u8; production::HEADER_LEN];
+    let read = platform.read_header(target, &mut header);
+    let root = platform.root_facts(target);
+    let facts = ThumbnailFacts {
+        location: item.location,
+        name: &item.name,
+        depth: item.depth,
+        identity_matches: seen.identity == item.identity,
+        links: seen.links,
+        attributes: seen.attributes,
+        logical_bytes: seen.logical_size,
+        allocated_bytes: seen.allocated_size,
+        age_days: age_days(seen.times, platform.now()),
+        recorded_root: item.root_identity,
+        root,
+        header: read.map(|len| &header[..len.min(header.len())]),
+    };
+    let refused = |rule_satisfied, block| ProductionVerdict {
+        rule_satisfied,
+        blocked: Some(block),
+        available: false,
+    };
+    production::check_thumbnail(&facts).map_err(|block| refused(false, block))?;
+    if !root.is_ok_and(|facts| permit.root_matches(&facts)) {
+        return Err(refused(true, ProductionBlock::RootIdentityMismatch));
+    }
+    if !permit.grants(item) {
+        return Err(refused(true, ProductionBlock::CategoryNotEnabled));
+    }
+    Ok(ProductionVerdict {
+        rule_satisfied: true,
+        blocked: None,
+        available: true,
+    })
 }
 
 type Rejection = (OutcomeReason, Option<BlockReason>);
@@ -726,23 +1154,56 @@ fn delete_reason(error: FsError) -> OutcomeReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Authorization without a start deadline (simulation, or a run that
+    /// already started).
+    fn authorized(cancel: &Cancellation) -> bool {
+        cancel.authorize_start(None, &Instant::now).is_ok()
+    }
 
     #[test]
     fn operation_authorization_and_cancel_have_both_orders() {
         let cancel = Cancellation::new();
-        assert!(cancel.authorize_start());
+        assert!(authorized(&cancel));
         assert!(cancel.request());
-        assert!(!cancel.authorize_start());
+        assert!(!authorized(&cancel));
         assert!(cancel.close());
         assert!(!cancel.request());
         let cancel = Cancellation::new();
         assert!(cancel.request());
-        assert!(!cancel.authorize_start());
+        assert!(!authorized(&cancel));
         assert!(cancel.close());
         let cancel = Cancellation::new();
         assert!(!cancel.close());
         assert!(!cancel.request());
-        assert!(!cancel.authorize_start());
+        assert!(!authorized(&cancel));
+    }
+
+    /// F-03b: the deadline is part of the authorization decision, read from
+    /// the given clock; cancellation takes precedence when both refuse.
+    #[test]
+    fn authorization_decides_the_deadline_and_cancellation_wins() {
+        let origin = Instant::now();
+        let deadline = origin + Duration::from_secs(60);
+        let before = || deadline - Duration::from_nanos(1);
+        let at = || deadline;
+
+        let cancel = Cancellation::new();
+        assert_eq!(cancel.authorize_start(Some(deadline), &before), Ok(()));
+        assert_eq!(
+            cancel.authorize_start(Some(deadline), &at),
+            Err(OutcomeReason::StartExpired)
+        );
+        // Without a deadline (a started run) the same instant is fine.
+        assert_eq!(cancel.authorize_start(None, &at), Ok(()));
+        // Both forbid the start: the accepted cancellation decides.
+        assert!(cancel.request());
+        assert_eq!(
+            cancel.authorize_start(Some(deadline), &at),
+            Err(OutcomeReason::Cancelled)
+        );
+        assert!(cancel.close());
     }
 
     #[test]
@@ -753,12 +1214,12 @@ mod tests {
             std::thread::scope(|scope| {
                 let worker = scope.spawn(|| {
                     barrier.wait();
-                    cancel.authorize_start()
+                    authorized(&cancel)
                 });
                 barrier.wait();
                 assert!(cancel.request());
                 let _authorized_before_request = worker.join().expect("worker");
-                assert!(!cancel.authorize_start());
+                assert!(!authorized(&cancel));
             });
             assert!(cancel.close());
         }

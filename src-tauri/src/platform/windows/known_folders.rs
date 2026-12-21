@@ -18,7 +18,7 @@ use crate::scanner::KnownBase;
 /// Upper bound when reading the returned string, in UTF-16 units.
 const MAX_PATH_UNITS: usize = 32_768;
 /// Must match `identifier` in `tauri.conf.json`: the app's own data folders.
-const APP_IDENTIFIER: &str = "com.woden.cleaner";
+pub(super) const APP_IDENTIFIER: &str = "com.woden.cleaner";
 
 pub fn base(base: KnownBase) -> Option<String> {
     let id = match base {

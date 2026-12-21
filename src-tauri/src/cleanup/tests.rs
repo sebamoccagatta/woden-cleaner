@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use super::executor::{Cancellation, ExecutionState, Outcome, OutcomeReason};
 use super::fake::{DAY, FakeCleanupPlatform, LOCAL, NORMAL, Sample, StubSource, sample};
-use super::journal::{FileJournal, Journal, interrupted_runs};
+use super::journal::Journal;
 use super::journal::{JournalProblem, Record, inspect};
 use super::manager::{CleanupError, CleanupManager, RunState, wait_for_execution};
 use super::plan::{MAX_SELECTION, PLAN_TTL, PlanState};
@@ -481,7 +481,7 @@ fn simulation_revalidates_everything_and_deletes_nothing() {
             .lock()
             .expect("opened")
             .iter()
-            .all(|(_, access)| *access == Access::Inspect)
+            .all(|(_, access)| matches!(access, Access::Inspect | Access::InspectHeader))
     );
 }
 
@@ -1075,9 +1075,10 @@ fn a_complete_consistent_journal_is_the_only_finished_one() {
         problem_of("plan-other", &lines),
         Some(JournalProblem::PlanMismatch)
     );
+    // An empty file has its own cause (still corrupt, never a success).
     assert_eq!(
         inspect(b"", &plan_id).map(|run| run.problem),
-        Some(JournalProblem::MissingBegin)
+        Some(JournalProblem::Empty)
     );
 }
 
@@ -1249,61 +1250,6 @@ fn a_journal_failure_before_an_operation_starts_deletes_nothing() {
     assert!(run.unresolved.is_empty());
 }
 
-#[cfg(windows)]
-#[test]
-fn unfinished_journals_in_a_folder_are_reported() {
-    use crate::platform::windows::FixtureDir;
-    let dir = FixtureDir::new("journal-interrupted");
-    let h = Harness::new();
-    h.temp("a", "one.tmp");
-    h.temp("b", "two.tmp");
-
-    // Finished run.
-    let plan = h.plan(&["a"]).expect("plan");
-    let mut journal = FileJournal::create(dir.path(), &plan.plan_id).expect("journal");
-    h.fixture_run(&plan, LOCAL, &mut journal, &Cancellation::new())
-        .expect("runs");
-    // A plan id can never be recorded twice.
-    assert!(FileJournal::create(dir.path(), &plan.plan_id).is_err());
-
-    // Interrupted run: the process died after the intent record.
-    let mut torn = FileJournal::create(dir.path(), "plan-torn").expect("journal");
-    torn.write(&Record::Begin {
-        plan_id: "plan-torn",
-        scan_session_id: SESSION,
-        mode: super::executor::ExecutionMode::FixtureDeletion,
-        started_at: 1,
-        files: 1,
-        estimated_logical_bytes: 1,
-        estimated_allocated_bytes: 1,
-    })
-    .expect("begin");
-    torn.write(&Record::Intent {
-        index: 0,
-        candidate_id: "b",
-    })
-    .expect("intent");
-    drop(torn);
-    std::fs::write(dir.path().join("plan-garbage.jsonl"), b"{not json").expect("writes");
-
-    let runs = interrupted_runs(dir.path());
-    let found: Vec<(&str, JournalProblem)> = runs
-        .iter()
-        .map(|r| (r.plan_id.as_str(), r.problem))
-        .collect();
-    assert_eq!(
-        found,
-        [
-            ("plan-garbage", JournalProblem::Truncated),
-            ("plan-torn", JournalProblem::Unfinished),
-        ]
-    );
-    assert_eq!(runs[1].unresolved, ["b"]);
-    assert_eq!(runs[1].started_at, Some(1));
-    assert!(FileJournal::create(dir.path(), r"..\escape").is_err());
-    assert!(interrupted_runs(&dir.path().join("missing")).is_empty());
-}
-
 // ---------------------------------------------- real deletion (fixture only)
 
 /// The whole pipeline (plan, consumption, executor, journal, Windows adapter)
@@ -1313,8 +1259,9 @@ fn unfinished_journals_in_a_folder_are_reported() {
 #[cfg(windows)]
 mod real {
     use super::*;
-    use crate::cleanup::port::{CleanupPlatform, Observed, TargetRequest};
-    use crate::platform::windows::{FixtureDir, WindowsCleanupPlatform};
+    use crate::cleanup::history::{self, LIMITS, RunStatus};
+    use crate::cleanup::port::{CleanupPlatform, Observed, RootFacts, TargetRequest};
+    use crate::platform::windows::{FixtureDir, JournalStore, WindowsCleanupPlatform};
 
     struct FixturePlatform {
         base: String,
@@ -1344,6 +1291,18 @@ mod real {
 
         fn observe(&self, target: &Self::Target) -> Result<Observed, FsError> {
             WindowsCleanupPlatform.observe(target)
+        }
+
+        fn inspect_root(&self, root_path: &str) -> Result<RootFacts, FsError> {
+            WindowsCleanupPlatform.inspect_root(root_path)
+        }
+
+        fn root_facts(&self, target: &Self::Target) -> Result<RootFacts, FsError> {
+            WindowsCleanupPlatform.root_facts(target)
+        }
+
+        fn read_header(&self, target: &Self::Target, buffer: &mut [u8]) -> Result<usize, FsError> {
+            WindowsCleanupPlatform.read_header(target, buffer)
         }
 
         fn delete(
@@ -1415,7 +1374,8 @@ mod real {
         // Someone writes to one file between the preview and the execution.
         std::fs::write(&paths[2], b"changed after planning").expect("rewrites");
 
-        let mut journal = FileJournal::create(journals.path(), &preview.plan_id).expect("journal");
+        let store = JournalStore::at(&canonical(journals.path()), LIMITS);
+        let mut journal = store.create(&preview.plan_id).expect("journal");
         let permit = DestructivePermit::for_fixture(root.clone());
         let report = manager
             .execute_in_fixture(
@@ -1440,7 +1400,182 @@ mod real {
         assert!(std::fs::metadata(&outside).is_ok(), "outside file kept");
         assert!(std::fs::metadata(temp.join("sub")).is_ok(), "folders kept");
         assert!(report.journal_complete);
-        assert!(interrupted_runs(journals.path()).is_empty());
+        drop(journal);
+        // The record reads back as one completed run, with nothing uncertain.
+        let page = history::page(&store.listing(), 0);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.runs[0].status, RunStatus::Completed);
+        assert_eq!(page.runs[0].deleted, 2);
+        assert!(page.runs[0].uncertain.is_empty());
+        assert_eq!(page.attention, 0);
+    }
+
+    /// A thumbnail-cache fixture under `<base>\Microsoft\Windows\Explorer`,
+    /// planned through the real adapter. Returns the manager, the plan and
+    /// the paths, in the order of `files`.
+    fn thumbnail_fixture(
+        base: &str,
+        files: &[(&str, &str, &[u8])],
+    ) -> (
+        CleanupManager<FixturePlatform, StubSource>,
+        crate::cleanup::PlanPreview,
+        String,
+        Vec<String>,
+    ) {
+        use crate::cleanup::production::thumbnail_header;
+        let explorer = std::path::Path::new(base).join(r"Microsoft\Windows\Explorer");
+        std::fs::create_dir_all(&explorer).expect("creates Explorer");
+        let root = canonical(&explorer);
+        let platform = FixturePlatform {
+            base: base.to_owned(),
+        };
+        let source = StubSource::new(SESSION);
+        let mut paths = Vec::new();
+        let mut ids = Vec::new();
+        for (id, name, header) in files {
+            let path = format!(r"{root}\{name}");
+            let mut bytes = if header.is_empty() {
+                thumbnail_header(
+                    super::super::production::expected_cache_type(name).unwrap_or(0),
+                    24,
+                )
+                .to_vec()
+            } else {
+                header.to_vec()
+            };
+            bytes.resize(4096, 0);
+            std::fs::write(&path, &bytes).expect("writes fixture");
+            let components = vec![(*name).to_owned()];
+            let request = TargetRequest {
+                root_path: &root,
+                expected_root: &root,
+                components: &components,
+            };
+            let (_, observed) = platform
+                .open_target(&request, Access::Inspect)
+                .expect("inspects the fixture");
+            let mut entry = sample(RootLocation::ExplorerCache, &[], name);
+            entry.found.identity = observed.identity;
+            entry.found.path = observed.final_path.clone();
+            entry.found.root = Arc::from(root.as_str());
+            entry.found.depth = 0;
+            entry.found.logical_bytes = observed.logical_size.unwrap_or(0);
+            entry.found.allocated_bytes = observed.allocated_size;
+            entry.found.attributes = Some(observed.attributes);
+            entry.found.times = observed.times;
+            entry.found.age_days = Some(30);
+            source.insert(id, entry.found);
+            paths.push(path);
+            ids.push((*id).to_owned());
+        }
+        let manager = CleanupManager::new(platform, Arc::clone(&source), Gate::new());
+        let preview = manager.create_plan(SESSION, &ids).expect("plan");
+        assert_eq!(preview.items.len(), files.len());
+        (manager, preview, root, paths)
+    }
+
+    #[test]
+    fn a_production_plan_runs_through_the_real_adapter_lock_and_record() {
+        let fixture = FixtureDir::new("cleanup-production");
+        let journals = FixtureDir::new("cleanup-production-journal");
+        let base = canonical(fixture.path());
+        let (manager, preview, root, paths) = thumbnail_fixture(
+            &base,
+            &[
+                ("a", "thumbcache_256.db", b""),
+                ("b", "thumbcache_96.db", b"XXXX not a thumbnail cache"),
+                ("c", "thumbcache_32.db", b""),
+            ],
+        );
+        // A second name for `c` after planning: hard-linked files are kept.
+        let link = format!(r"{base}\link.db");
+        std::fs::hard_link(&paths[2], &link).expect("hard link");
+        // Sentinels: a file in the same folder outside the plan, and one
+        // outside the root.
+        let sentinel = format!(r"{root}\thumbcache_idx.db");
+        std::fs::write(&sentinel, b"sentinel").expect("writes");
+        let outside = format!(r"{base}\keep.db");
+        std::fs::write(&outside, b"outside").expect("writes");
+
+        let store = JournalStore::at(&canonical(journals.path()), LIMITS);
+        manager
+            .execute_with_fixture_grant(
+                &preview.plan_id,
+                &preview.confirmation,
+                store.clone(),
+                &root,
+            )
+            .expect("starts");
+        let report = wait_for_execution(&manager, &preview.plan_id, Duration::from_secs(10))
+            .expect("status")
+            .report
+            .expect("report");
+
+        assert_eq!(
+            report.mode,
+            crate::cleanup::executor::ExecutionMode::Production
+        );
+        assert_eq!(report.state, ExecutionState::Completed);
+        assert_eq!(outcome_of(&report, "a"), (Outcome::Deleted, None));
+        assert_eq!(
+            outcome_of(&report, "b"),
+            (Outcome::Skipped, Some(OutcomeReason::ProductionRejected))
+        );
+        assert_eq!(
+            outcome_of(&report, "c"),
+            (Outcome::Skipped, Some(OutcomeReason::HardLinked))
+        );
+        assert!(std::fs::metadata(&paths[0]).is_err());
+        for kept in [&paths[1], &paths[2], &link, &sentinel, &outside] {
+            assert!(std::fs::metadata(kept).is_ok(), "{kept}");
+        }
+        assert!(report.journal_complete);
+        // The instance lock was released and the record reads back whole.
+        drop(store.lock().expect("lock free after the run"));
+        let page = history::page(&store.listing(), 0);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.runs[0].status, RunStatus::Completed);
+        assert_eq!(page.runs[0].deleted, 1);
+        assert_eq!(page.attention, 0);
+    }
+
+    #[test]
+    fn another_holder_of_the_instance_lock_blocks_before_consuming() {
+        let fixture = FixtureDir::new("cleanup-production-lock");
+        let journals = FixtureDir::new("cleanup-production-lock-journal");
+        let base = canonical(fixture.path());
+        let (manager, preview, root, paths) =
+            thumbnail_fixture(&base, &[("a", "thumbcache_256.db", b"")]);
+        let directory = canonical(journals.path());
+        // Another "instance": a separate store on the same directory.
+        let other = JournalStore::at(&directory, LIMITS);
+        let held = other.lock().expect("other instance locks");
+        let store = JournalStore::at(&directory, LIMITS);
+        assert_eq!(
+            manager
+                .execute_with_fixture_grant(
+                    &preview.plan_id,
+                    &preview.confirmation,
+                    store.clone(),
+                    &root,
+                )
+                .err(),
+            Some(CleanupError::OtherInstanceRunning)
+        );
+        assert!(std::fs::metadata(&paths[0]).is_ok());
+        assert_eq!(
+            manager.plan(&preview.plan_id).map(|plan| plan.state),
+            Ok(crate::cleanup::plan::PlanState::Ready)
+        );
+        drop(held);
+        manager
+            .execute_with_fixture_grant(&preview.plan_id, &preview.confirmation, store, &root)
+            .expect("starts once the lock is free");
+        let report = wait_for_execution(&manager, &preview.plan_id, Duration::from_secs(10))
+            .expect("status")
+            .report
+            .expect("report");
+        assert_eq!(report.totals.deleted, 1);
     }
 }
 
@@ -1590,4 +1725,156 @@ fn cancel_during_failed_intent_persistence_deletes_nothing() {
         (Outcome::Skipped, Some(OutcomeReason::JournalUnavailable))
     );
     assert!(!report.journal_complete);
+}
+
+/// Simulates `ids` and returns the report once it settles.
+fn simulate_report(h: &Harness, ids: &[&str]) -> super::executor::ExecutionReport {
+    let plan = h.plan(ids).expect("plan");
+    h.manager
+        .simulate(&plan.plan_id, &plan.confirmation)
+        .expect("starts");
+    wait_for_execution(&h.manager, &plan.plan_id, Duration::from_secs(5))
+        .expect("status")
+        .report
+        .expect("report")
+}
+
+fn thumbnail(h: &Harness, id: &str, name: &str, header: Option<&[u8]>) -> String {
+    let path = h.add(id, sample(RootLocation::ExplorerCache, &[], name));
+    if let Some(header) = header {
+        h.platform().set_header(&path, header);
+    }
+    path
+}
+
+fn verdict(
+    report: &super::executor::ExecutionReport,
+    id: &str,
+) -> Option<super::production::ProductionVerdict> {
+    report
+        .items
+        .iter()
+        .find(|item| item.candidate_id == id)
+        .expect("item reported")
+        .production
+}
+
+#[test]
+fn a_thumbnail_simulation_reports_the_strict_rule_without_changing_anything() {
+    use super::production::{ProductionBlock, thumbnail_header};
+    let h = Harness::new();
+    let path = thumbnail(&h, "t", "thumbcache_256.db", Some(&thumbnail_header(4, 24)));
+    let temp = h.temp("a", "one.tmp");
+    let report = simulate_report(&h, &["t", "a"]);
+    assert_eq!(report.state, ExecutionState::Completed);
+    assert_eq!(outcome_of(&report, "t").0, Outcome::WouldDelete);
+    let seen = verdict(&report, "t").expect("verdict");
+    assert!(seen.rule_satisfied);
+    // The rule passes but no category is enabled: never available.
+    assert_eq!(seen.blocked, Some(ProductionBlock::CategoryNotEnabled));
+    assert!(!seen.available);
+    // Other locations carry no verdict and keep the inspect-only access.
+    assert_eq!(verdict(&report, "a"), None);
+    let opened = h.platform().opened.lock().expect("opened").clone();
+    assert!(opened.contains(&(path.clone(), Access::InspectHeader)));
+    assert!(opened.contains(&(temp.clone(), Access::Inspect)));
+    assert!(h.platform().exists(&path) && h.platform().exists(&temp));
+    assert!(h.platform().deleted.lock().expect("deleted").is_empty());
+    // The root was inspected once, when the plan was built.
+    assert_eq!(h.platform().inspected_roots.lock().expect("roots").len(), 1);
+}
+
+#[test]
+fn the_index_unknown_formats_and_truncated_headers_are_blocked_in_simulation() {
+    use super::production::{ProductionBlock, thumbnail_header};
+    let h = Harness::new();
+    thumbnail(&h, "idx", "thumbcache_idx.db", Some(b"\0\0\0\0IMMM"));
+    thumbnail(
+        &h,
+        "fake",
+        "thumbcache_32.db",
+        Some(b"MZ\x90\0not a cache at all.."),
+    );
+    thumbnail(
+        &h,
+        "short",
+        "thumbcache_48.db",
+        Some(&thumbnail_header(2, 24)[..10]),
+    );
+    thumbnail(
+        &h,
+        "wrong",
+        "thumbcache_96.db",
+        Some(&thumbnail_header(4, 24)),
+    );
+    let report = simulate_report(&h, &["idx", "fake", "short", "wrong"]);
+    let block = |id| verdict(&report, id).and_then(|v| v.blocked);
+    assert_eq!(block("idx"), Some(ProductionBlock::NameNotAuthorized));
+    assert_eq!(block("fake"), Some(ProductionBlock::FormatNotRecognized));
+    assert_eq!(block("short"), Some(ProductionBlock::HeaderTruncated));
+    assert_eq!(block("wrong"), Some(ProductionBlock::FormatNotRecognized));
+    for id in ["idx", "fake", "short", "wrong"] {
+        // Information only: the simulated outcome is unchanged.
+        assert_eq!(outcome_of(&report, id).0, Outcome::WouldDelete);
+        assert!(!verdict(&report, id).expect("verdict").rule_satisfied);
+    }
+}
+
+#[test]
+fn a_root_that_changed_since_the_plan_is_blocked_in_simulation() {
+    use super::fake::ROOT_IDENTITY;
+    use super::port::RootFacts;
+    use super::production::{ProductionBlock, thumbnail_header};
+    use crate::scanner::FileIdentity;
+    let h = Harness::new();
+    thumbnail(&h, "t", "thumbcache_256.db", Some(&thumbnail_header(4, 24)));
+    let plan = h.plan(&["t"]).expect("plan");
+    // The folder is swapped after planning: same path, another directory.
+    h.platform().set_root(Ok(RootFacts {
+        identity: FileIdentity {
+            file_id: [0xBB; 16],
+            ..ROOT_IDENTITY
+        },
+        ntfs: true,
+        local_fixed: true,
+    }));
+    h.manager
+        .simulate(&plan.plan_id, &plan.confirmation)
+        .expect("starts");
+    let report = wait_for_execution(&h.manager, &plan.plan_id, Duration::from_secs(5))
+        .expect("status")
+        .report
+        .expect("report");
+    assert_eq!(
+        verdict(&report, "t").and_then(|v| v.blocked),
+        Some(ProductionBlock::RootIdentityMismatch)
+    );
+}
+
+#[test]
+fn an_unverifiable_root_or_volume_is_blocked_in_simulation() {
+    use super::fake::ROOT_IDENTITY;
+    use super::port::RootFacts;
+    use super::production::{ProductionBlock, thumbnail_header};
+    let h = Harness::new();
+    thumbnail(&h, "t", "thumbcache_256.db", Some(&thumbnail_header(4, 24)));
+    h.platform().set_root(Err(FsError::AccessDenied));
+    let report = simulate_report(&h, &["t"]);
+    assert_eq!(
+        verdict(&report, "t").and_then(|v| v.blocked),
+        Some(ProductionBlock::RootUnverified)
+    );
+
+    let h = Harness::new();
+    thumbnail(&h, "t", "thumbcache_256.db", Some(&thumbnail_header(4, 24)));
+    h.platform().set_root(Ok(RootFacts {
+        identity: ROOT_IDENTITY,
+        ntfs: false,
+        local_fixed: true,
+    }));
+    let report = simulate_report(&h, &["t"]);
+    assert_eq!(
+        verdict(&report, "t").and_then(|v| v.blocked),
+        Some(ProductionBlock::UnsupportedVolume)
+    );
 }

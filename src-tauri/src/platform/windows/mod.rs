@@ -2,15 +2,18 @@
 //! Every `unsafe` block in the crate lives under `platform/` with its
 //! `// SAFETY:` justification.
 //!
-//! Only query APIs are used: no process is spawned, nothing is written, and no
-//! administrator rights are needed. Directory enumeration happens only in
-//! `scan`, inside the authorized roots, with read-attribute handles. The
-//! single destructive call (`cleanup`, same-handle deletion) is reachable
-//! only with a `DestructivePermit`, which production builds cannot create.
+//! Only query APIs are used on user data: no process is spawned and no
+//! administrator rights are needed. Directory enumeration happens in `scan`,
+//! inside the authorized roots, and in `journal_store`, inside the app's own
+//! journal folder. The only writes are the app's own journal records,
+//! acknowledgements and instance lock (`journal_store`). The single
+//! destructive call (`cleanup`, same-handle deletion) is reachable only with
+//! a `DestructivePermit`, which production builds cannot create.
 
 mod cleanup;
 #[cfg(test)]
 mod fixture;
+mod journal_store;
 mod known_folders;
 mod machine;
 mod registry;
@@ -19,6 +22,7 @@ mod volumes;
 mod wide;
 
 pub use cleanup::WindowsCleanupPlatform;
+pub use journal_store::{JournalStore, StoreError};
 pub use scan::WindowsScanPlatform;
 
 #[cfg(test)]

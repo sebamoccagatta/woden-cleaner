@@ -6,9 +6,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::journal::{Journal, Record};
 use super::manager::CandidateSource;
-use super::port::TargetRequest;
-use super::port::{Access, CleanupPlatform, DeleteError, DestructivePermit, Observed};
+use super::port::{Access, CleanupPlatform, DeleteError, DestructivePermit, Observed, RootFacts};
+use super::port::{JournalError, RunJournal, TargetRequest};
 use crate::safety::join;
 use crate::scanner::{
     CategoryId, DetectionReason, Eligibility, FileIdentity, FileTimes, Found, FsError, KnownBase,
@@ -59,8 +60,20 @@ pub struct FakeCleanupPlatform {
     pub mutate_on_mark: Mutex<Option<Box<dyn Fn(&mut Observed) + Send>>>,
     /// Withdrawing a mark fails: a changed file is deleted anyway.
     pub fail_unmark: AtomicBool,
+    /// First bytes of each file (by lowercase path); missing means empty.
+    pub headers: Mutex<HashMap<String, Vec<u8>>>,
+    /// What every root reports (`inspect_root` and `root_facts`).
+    pub root: Mutex<Option<Result<RootFacts, FsError>>>,
+    /// Paths of roots inspected when plans were built.
+    pub inspected_roots: Mutex<Vec<String>>,
     free: AtomicU64,
 }
+
+/// Identity every fake root reports unless a test changes it.
+pub const ROOT_IDENTITY: FileIdentity = FileIdentity {
+    volume_serial: 7,
+    file_id: [0xAA; 16],
+};
 
 impl FakeCleanupPlatform {
     pub fn new() -> Self {
@@ -96,6 +109,22 @@ impl FakeCleanupPlatform {
 
     pub fn set_base(&self, base: KnownBase, value: Option<&str>) {
         lock(&self.bases).insert(base, value.map(str::to_owned));
+    }
+
+    pub fn set_header(&self, path: &str, header: &[u8]) {
+        lock(&self.headers).insert(path.to_lowercase(), header.to_vec());
+    }
+
+    pub fn set_root(&self, root: Result<RootFacts, FsError>) {
+        *lock(&self.root) = Some(root);
+    }
+
+    fn root_or_default(&self) -> Result<RootFacts, FsError> {
+        lock(&self.root).unwrap_or(Ok(RootFacts {
+            identity: ROOT_IDENTITY,
+            ntfs: true,
+            local_fixed: true,
+        }))
     }
 }
 
@@ -144,7 +173,7 @@ impl CleanupPlatform for FakeCleanupPlatform {
         if let Some(error) = file.open_error {
             return Err(error);
         }
-        if access == Access::Delete && file.in_use {
+        if access.deletes() && file.in_use {
             return Err(FsError::InUse);
         }
         Ok((FakeTarget { path, access }, file.observed))
@@ -160,13 +189,35 @@ impl CleanupPlatform for FakeCleanupPlatform {
             .ok_or(FsError::NotFound)
     }
 
+    fn inspect_root(&self, root_path: &str) -> Result<RootFacts, FsError> {
+        lock(&self.inspected_roots).push(root_path.to_owned());
+        self.root_or_default()
+    }
+
+    fn root_facts(&self, _target: &FakeTarget) -> Result<RootFacts, FsError> {
+        self.root_or_default()
+    }
+
+    fn read_header(&self, target: &FakeTarget, buffer: &mut [u8]) -> Result<usize, FsError> {
+        if !target.access.reads_header() {
+            return Err(FsError::Unsupported);
+        }
+        let headers = lock(&self.headers);
+        let bytes = headers
+            .get(&target.path.to_lowercase())
+            .map_or(&[][..], Vec::as_slice);
+        let len = bytes.len().min(buffer.len());
+        buffer[..len].copy_from_slice(&bytes[..len]);
+        Ok(len)
+    }
+
     fn delete(
         &self,
         target: FakeTarget,
         permit: &DestructivePermit,
         verify: &dyn Fn(&Observed) -> bool,
     ) -> Result<(), DeleteError> {
-        if target.access != Access::Delete {
+        if !target.access.deletes() {
             return Err(DeleteError::Refused(FsError::Unsupported));
         }
         if !permit.allows(&target.path) {
@@ -215,6 +266,147 @@ impl CleanupPlatform for FakeCleanupPlatform {
 
     fn free_space(&self, _path: &str) -> Option<u64> {
         Some(self.free.load(Ordering::Relaxed))
+    }
+}
+
+/// Stage of the persistent journal a test makes fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalStage {
+    Capacity,
+    Lock,
+    Create,
+    /// The n-th record written (0 = `begin`).
+    Write(usize),
+}
+
+#[derive(Default)]
+pub struct RunJournalState {
+    /// Records of each plan, as JSON lines.
+    pub records: Mutex<HashMap<String, Vec<serde_json::Value>>>,
+    /// Another instance holds the lock.
+    pub lock_held: AtomicBool,
+    /// Whether the lock is held by a run right now.
+    pub locked: AtomicBool,
+    pub fail: Mutex<Option<(JournalStage, JournalError)>>,
+    /// Runs inside `create`, before the record exists.
+    #[allow(clippy::type_complexity)]
+    pub on_create: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Runs after the n-th record (0 = `begin`) was stored.
+    #[allow(clippy::type_complexity)]
+    pub on_write: Mutex<Option<Box<dyn Fn(usize) + Send>>>,
+    /// Runs right after the instance lock was taken.
+    #[allow(clippy::type_complexity)]
+    pub on_lock: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+/// In-memory `RunJournal`: records per plan, an instance lock and failures
+/// injectable at each stage. Clones share the same state.
+#[derive(Clone, Default)]
+pub struct FakeRunJournal {
+    pub state: Arc<RunJournalState>,
+}
+
+impl FakeRunJournal {
+    pub fn fail(&self, stage: JournalStage, error: JournalError) {
+        *lock(&self.state.fail) = Some((stage, error));
+    }
+
+    fn failure(&self, stage: JournalStage) -> Option<JournalError> {
+        lock(&self.state.fail)
+            .filter(|(failing, _)| *failing == stage)
+            .map(|(_, error)| error)
+    }
+
+    pub fn records(&self, plan_id: &str) -> Option<Vec<serde_json::Value>> {
+        lock(&self.state.records).get(plan_id).cloned()
+    }
+
+    pub fn types(&self, plan_id: &str) -> Vec<String> {
+        self.records(plan_id)
+            .unwrap_or_default()
+            .iter()
+            .map(|line| line["type"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+}
+
+pub struct FakeLock {
+    state: Arc<RunJournalState>,
+}
+
+impl Drop for FakeLock {
+    fn drop(&mut self) {
+        self.state.locked.store(false, Ordering::SeqCst);
+    }
+}
+
+pub struct FakeRecord {
+    journal: FakeRunJournal,
+    plan_id: String,
+    writes: usize,
+}
+
+impl Journal for FakeRecord {
+    fn write(&mut self, record: &Record<'_>) -> std::io::Result<()> {
+        let index = self.writes;
+        self.writes += 1;
+        if self.journal.failure(JournalStage::Write(index)).is_some() {
+            return Err(std::io::Error::other("disk full"));
+        }
+        let line = serde_json::to_value(record).map_err(std::io::Error::other)?;
+        lock(&self.journal.state.records)
+            .entry(self.plan_id.clone())
+            .or_default()
+            .push(line);
+        if let Some(hook) = lock(&self.journal.state.on_write).as_ref() {
+            hook(index);
+        }
+        Ok(())
+    }
+}
+
+impl RunJournal for FakeRunJournal {
+    type Lock = FakeLock;
+    type Writer = FakeRecord;
+
+    fn check_capacity(&self) -> Result<(), JournalError> {
+        self.failure(JournalStage::Capacity).map_or(Ok(()), Err)
+    }
+
+    fn lock(&self) -> Result<FakeLock, JournalError> {
+        if let Some(error) = self.failure(JournalStage::Lock) {
+            return Err(error);
+        }
+        if self.state.lock_held.load(Ordering::SeqCst)
+            || self.state.locked.swap(true, Ordering::SeqCst)
+        {
+            return Err(JournalError::LockHeld);
+        }
+        if let Some(hook) = lock(&self.state.on_lock).as_ref() {
+            hook();
+        }
+        Ok(FakeLock {
+            state: Arc::clone(&self.state),
+        })
+    }
+
+    fn create(&self, plan_id: &str) -> Result<FakeRecord, JournalError> {
+        if let Some(hook) = lock(&self.state.on_create).as_ref() {
+            hook();
+        }
+        if let Some(error) = self.failure(JournalStage::Create) {
+            return Err(error);
+        }
+        let mut records = lock(&self.state.records);
+        if records.contains_key(plan_id) {
+            return Err(JournalError::Unavailable);
+        }
+        records.insert(plan_id.to_owned(), Vec::new());
+        Ok(FakeRecord {
+            journal: self.clone(),
+            plan_id: plan_id.to_owned(),
+            writes: 0,
+        })
     }
 }
 

@@ -25,6 +25,19 @@ vi.mock("../features/scan/service", () => ({
   fetchScanSummary: vi.fn(),
   fetchScanCandidates: vi.fn(),
 }));
+vi.mock("../features/history/service", () => ({
+  fetchCleanupHistory: vi.fn().mockResolvedValue({
+    runs: [],
+    page: 0,
+    pageSize: 20,
+    total: 0,
+    attention: 0,
+    complete: true,
+    storage: { recordable: true, problem: null },
+    acknowledgements: "complete",
+  }),
+  acknowledgeCleanupRun: vi.fn(),
+}));
 const fetchMock = vi.mocked(fetchSystemOverview);
 
 beforeEach(() => {
@@ -63,10 +76,13 @@ describe("App shell navigation", () => {
     ).not.toHaveAttribute("aria-current");
   });
 
-  it("gives every secondary section its own empty state and capabilities", () => {
+  it("gives every placeholder section its own empty state and capabilities", () => {
     render(<App />);
     const nav = getNav();
-    const secondary = SECTIONS.filter((section) => section.id !== "home");
+    // Historial is a working section with its own states (features/history).
+    const secondary = SECTIONS.filter(
+      (section) => section.id !== "home" && section.id !== "history",
+    );
 
     for (const section of secondary) {
       const copy = messages.sections[section.id as Exclude<typeof section.id, "home">];
@@ -84,7 +100,8 @@ describe("App shell navigation", () => {
     render(<App />);
     const nav = getNav();
     for (const section of SECTIONS.filter(
-      (candidate) => candidate.id !== "home" && candidate.id !== "cleanup",
+      (candidate) =>
+        candidate.id !== "home" && candidate.id !== "cleanup" && candidate.id !== "history",
     )) {
       fireEvent.click(
         within(nav).getByRole("button", { name: messages.sections[section.id].label }),

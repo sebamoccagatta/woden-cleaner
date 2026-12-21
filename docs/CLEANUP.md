@@ -6,17 +6,17 @@ Reglas del primer motor destructivo (`feat/temp-cleaner`): política de autoriza
 
 ## Modos de ejecución
 
-| Modo                               | Dónde existe                  | Qué hace                                                                                                     |
-| ---------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| Eliminación real sobre fixtures    | Solo en builds de test        | Borra por handle verificado, únicamente dentro de un directorio creado por el propio test.                   |
-| Simulación sobre candidatos reales | Producción (único disponible) | Abre cada archivo con permisos de solo lectura de atributos, revalida todo y reporta qué se eliminaría.      |
-| Ejecución real en producción       | **No existe**                 | Pendiente de auditoría y autorización. No hay comando, flag, variable de entorno ni argumento que la active. |
+| Modo                               | Dónde existe                  | Qué hace                                                                                                                                                                             |
+| ---------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Eliminación real sobre fixtures    | Solo en builds de test        | Borra por handle verificado, únicamente dentro de un directorio creado por el propio test.                                                                                           |
+| Simulación sobre candidatos reales | Producción (único disponible) | Abre cada archivo con permisos de solo lectura de atributos, revalida todo y reporta qué se eliminaría.                                                                              |
+| Ejecución real en producción       | **Inalcanzable**              | Implementada sin registrar ni habilitar; pendiente de auditoría, validación aislada y autorización. No hay comando registrado, flag, variable de entorno ni argumento que la active. |
 
 La restricción vive en Rust, no en un botón deshabilitado:
 
-- `CleanupPlatform::delete` exige un `DestructivePermit`. Su único constructor, `DestructivePermit::for_fixture(root)`, está marcado `#[cfg(test)]`: el binario de producción no contiene ningún valor de ese tipo, así que el camino destructivo es inalcanzable.
+- `CleanupPlatform::delete` exige un `DestructivePermit` (`cleanup::permit`). Tiene dos constructores: `for_fixture(root)`, `#[cfg(test)]`, y `production(...)`, `pub(super)`, que solo llama el consumo productivo del manager y exige un `Grant`. Fuera de los tests, la única variante de `Grant` envuelve un `ProductionCategory`, enum **sin variantes**: no existe ningún valor con el que construir un permiso productivo, así que el camino destructivo es inalcanzable en el binario normal. Detalle en [CLEANUP-PRODUCTION-DESIGN.md §4](CLEANUP-PRODUCTION-DESIGN.md#4-permiso-destructivo-productivo).
 - El permiso además solo autoriza rutas estrictamente dentro de su raíz de fixture (`is_within`), comprobado dos veces: en el executor (antes de abrir) y en el adaptador Windows (sobre la ruta final del handle, antes de marcar la eliminación).
-- La única ejecución expuesta por IPC es `simulate_cleanup`. Un test (`no_registered_command_can_run_a_real_cleanup`) lee la lista de comandos que registra `lib.rs` y falla si aparece un comando de eliminación o ejecución real.
+- La única ejecución expuesta por IPC es `simulate_cleanup`. Un test (`no_registered_command_can_run_a_real_cleanup`) lee la lista de comandos que registra `lib.rs` y falla si aparece un comando de eliminación o ejecución real. `execute_cleanup(planId, confirmation)` está implementado sin `#[tauri::command]` ni registro (otro test lo verifica); aun llamado directamente, responde `categoryNotEnabled` sin consumir el plan.
 
 ## Modelo de amenazas
 
@@ -45,6 +45,8 @@ Requisitos comunes a todas las reglas: elegibilidad `eligible`, nombre que no ca
 | `archivedErrorReport` | `%LOCALAPPDATA%\Microsoft\Windows\WER\ReportArchive` | Extensiones de WER (`wer`, `dmp`, `xml`…) | Exactamente 1        | 7 días            | 4096 MiB      |
 
 La antigüedad se mide sobre la más reciente de creación, escritura y cambio de metadatos. Las reglas son más estrictas que el análisis: `userTempFile` acepta solo `.tmp` (no `.log`, `.old`, `.chk`, `.etl`), pide el doble de antigüedad y limita el tamaño, porque un archivo grande es más probablemente algo que alguien quiere.
+
+Encima de estas reglas, `cleanup::production` fija por categoría un modo cerrado en código (`analysisOnly`, `simulation`, `production`, `protected`) y separa la autorización de simulación de la de producción: `ProductionCategory` no tiene variantes, así que ninguna categoría puede ejecutarse de verdad. En la simulación de la caché de miniaturas se evalúa además la regla productiva estricta (lista cerrada de 14 nombres sin `thumbcache_idx.db`, identidad de la raíz, NTFS local fijo, atributos, antigüedad, tamaño, un vínculo y cabecera leída por el mismo handle) como veredicto **informativo**: nunca cambia el resultado ni autoriza nada.
 
 Quedan **diferidos** (se muestran con su motivo, nunca entran en un plan):
 
@@ -182,18 +184,20 @@ Resultados reales (copia de una DLL del sistema dentro del fixture, sección `SE
 
 ## Registro persistente y recuperación
 
-`cleanup::journal` escribe un archivo JSON-lines por ejecución real (`<dir>/<planId>.jsonl`, creado con `create_new`: un plan nunca se registra dos veces). Cada registro se baja a disco (`sync_data`) antes de seguir:
+`cleanup::journal` define los registros y su validación; `platform::windows::JournalStore` los guarda en `%LOCALAPPDATA%\com.woden.cleaner\cleanup-journal\plan-<32 hex>.jsonl` (ubicación resuelta con `SHGetKnownFolderPath`, carpetas abiertas relativas al handle del padre sin seguir reparse points, registro creado con `FILE_CREATE` exclusivo y `FILE_WRITE_THROUGH`, compartido solo para lectura). Cada registro comprueba el margen libre (16 MiB, una comprobación, no una reserva) y el tope de 4 MiB, se escribe completo y se baja a disco (`FlushFileBuffers`) antes de seguir:
 
 1. `begin`: plan, sesión, modo, inicio, cantidad de archivos y tamaños estimados. **Antes de cualquier eliminación.** Si no se puede escribir, no se elimina nada.
-2. `intent`: posición en el plan e id del candidato, antes de iniciar la operación. Si falla, la ejecución se detiene antes de esa operación (falla cerrada).
+2. `intent`: posición en el plan, id del candidato, nombre (no ruta) e identidad nativa (volumen + file id), antes de iniciar la operación. Si falla, la ejecución se detiene antes de esa operación (falla cerrada).
 3. `outcome`: misma posición y resultado del archivo (eliminado, omitido, fallido, motivo, tamaños). Si falla, la ejecución se detiene antes del archivo siguiente.
 4. `finish`: estado final, conteos, bytes lógicos y asignados eliminados, espacio libre antes y después.
 
-La lectura (`journal::inspect`, `interrupted_runs`) parsea cada línea a un registro **tipado** (campos desconocidos o tipos inválidos son error) y valida la secuencia completa: un único `begin` primero, del mismo plan y en modo de eliminación; `intent` en orden de plan y dentro de la cantidad de archivos; cada `outcome` responde a la operación pendiente (misma posición e id); sin operaciones ni resultados duplicados; `finish` completo con conteos y bytes coherentes con los resultados registrados; nada después de `finish`; toda línea terminada en salto de línea (una última línea cortada nunca se acepta, aunque sea JSON válido).
+La lectura (`journal::summarize`) parsea cada línea a un registro **tipado** (campos desconocidos o tipos inválidos son error) y valida la secuencia completa: un único `begin` primero, del mismo plan y en modo de eliminación; `intent` en orden de plan, dentro de la cantidad de archivos, con nombre e identidad válidos; cada `outcome` responde a la operación pendiente (misma posición e id); sin operaciones ni resultados duplicados; `finish` completo con conteos y bytes coherentes; nada después de `finish`; toda línea terminada en salto de línea.
 
-Solo un registro completo y coherente cuenta como terminado. Todo lo demás se informa con su problema (`unfinished`, `truncated`, `invalidRecord`, `countMismatch`, `recordAfterFinish`, `duplicateOperation`...) y nunca se presenta como éxito. Un `intent` sin `outcome` queda en `unresolved`: su resultado es **desconocido** (el archivo puede o no existir) y nada lo reintenta automáticamente. Solo se guardan ids, nombres de archivo, categorías, tamaños y resultados: ni contenido, ni rutas completas, ni credenciales.
+Solo un registro completo y coherente cuenta como terminado. Todo lo demás se informa con su problema (`unfinished`, `truncated`, `invalidRecord`, `countMismatch`, `linked`, `tooLarge`...) y nunca se presenta como éxito. Un `intent` sin `outcome` o un resultado `deleteUncertain` es una **operación incierta**: su resultado es desconocido y nada la reintenta. Solo se guardan ids, nombres de archivo, identidad nativa, categorías, tamaños y resultados: ni contenido, ni rutas completas, ni credenciales.
 
-Hoy el registro solo lo usan las ejecuciones reales sobre fixtures (en tests). **Pendiente** y fuera de alcance: ubicación en producción (directorio de datos de la app), retención y recuperación al iniciar.
+**Recuperación al iniciar y historial** (`cleanup::history`, solo lectura): estados con precedencia actividad indeterminada > corrupta > incierta > interrumpida > fallida / cancelada / completada. Las operaciones inciertas se muestran siempre, también bajo un `finish` de cancelación o fallo. Un registro retenido tiene actividad indeterminada: el bloqueo global no permite identificarlo como activo en otra instancia. Límites globales: 1024 entradas, 512 registros, 64 MiB leídos (presupuesto de lectura, no límite estricto de memoria ni cuota de disco), 1024 reconocimientos; al agotarse se informa y no puede registrarse (ni, por lo tanto, iniciarse) ninguna ejecución real. Los reconocimientos son archivos vacíos aparte (`acknowledged\plan-….ack`), nunca una modificación del registro. Solo se puede reconocer un registro cuyo contenido se leyó e inspeccionó en un listado nuevo al procesar la solicitud; uno bloqueado, no disponible o no inspeccionado (varios nombres, tamaño excedido) se rechaza sin crear marca y su aviso sigue visible. Nada borra registros en esta etapa. Detalle completo, garantías de durabilidad y límites ante cortes de energía en [CLEANUP-PRODUCTION-DESIGN.md](CLEANUP-PRODUCTION-DESIGN.md#5-journal-persistente-implementado-solo-lo-usan-ejecuciones-sobre-fixtures).
+
+Hoy solo escriben registros las ejecuciones reales sobre fixtures (en tests): producción no tiene ejecución real, así que el historial queda vacío.
 
 ## Fixtures de prueba
 
@@ -218,9 +222,11 @@ La simulación muestra solo la estimación y declara explícitamente que no elim
 
 ## Condiciones para habilitar la ejecución en producción
 
+El diseño (política productiva, permiso, journal, recuperación, IPC, validación y criterios GO/NO-GO) está en [CLEANUP-PRODUCTION-DESIGN.md](CLEANUP-PRODUCTION-DESIGN.md). La política, la regla estricta, el journal, la recuperación, el historial, el permiso productivo, el consumo productivo (`CleanupManager::execute`) y `execute_cleanup` están implementados, pero **inalcanzables**: ninguna categoría es productiva y el comando no está registrado. Siguen pendientes: D-1 sin aceptar, D-4 (retención), una decisión sobre R-9 antes de habilitar, la ventana residual N-01, **R-10** (una interrupción del proceso entre el marcado y su verificación completa la eliminación sin verificar; bloqueante de habilitación, ver [R-10](CLEANUP-PRODUCTION-DESIGN.md#r-10-aborto-durante-el-marcado-de-eliminación-bloqueante-de-habilitación)) y la validación destructiva aislada (§8.1, definida y no ejecutada).
+
 1. Auditoría de seguridad independiente de esta rama (Codex) sin hallazgos abiertos, incluida una decisión explícita sobre la ventana residual de metadatos (N-01) y la verificación de imágenes mapeadas en otros builds (N-02).
 2. Autorización explícita del responsable del proyecto, posterior a la auditoría.
 3. Diseño revisado de cómo se crea un permiso en producción (por ejemplo, ligado a un plan consumido y a sus raíces autorizadas, nunca a una ruta arbitraria), sin flags ni variables de entorno.
-4. Ubicación del registro en el directorio de datos de la app, informe de ejecuciones interrumpidas al iniciar y retención definida.
+4. ~~Ubicación del registro en el directorio de datos de la app e informe de ejecuciones interrumpidas al iniciar~~ (implementados). Pendiente: la retención (D-4), que será una operación destructiva propia sobre datos de la app.
 5. Comando IPC de ejecución real con el mismo contrato (`planId` + confirmación), tests de regresión del contrato y actualización de esta guía, [SECURITY.md](SECURITY.md) y [ARCHITECTURE.md](ARCHITECTURE.md).
 6. Validación manual en una máquina de prueba (nunca con datos reales del responsable) y revisión de la checklist de [criterios de aceptación](SECURITY.md#criterios-de-aceptación-para-funcionalidades-destructivas).

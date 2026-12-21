@@ -126,6 +126,8 @@ get_scan_candidates(...)                        -> CandidatePage { items: [Candi
 create_cleanup_plan(sessionId, candidateIds)    -> PlanPreview { planId, confirmation, items, rejected, totals }
 simulate_cleanup(planId, confirmation)          -> ExecutionStatus { state, processed, report? }
 get_cleanup_execution(planId)                   -> ExecutionStatus
+get_cleanup_history(page)                       -> HistoryPage { runs, total, attention, complete, storage }
+acknowledge_cleanup_run(planId)                 -> ()   // archivo aparte; nunca modifica el registro
 ```
 
 No existe un comando de ejecución real: se agregará solo tras la auditoría y la autorización descritas en [CLEANUP.md](CLEANUP.md#condiciones-para-habilitar-la-ejecución-en-producción).
@@ -186,7 +188,8 @@ struct ExecutionReport {
 
 ## Persistencia
 
-- Ubicación: directorio de datos de la aplicación del usuario provisto por Tauri (`app_data_dir`), nunca junto al ejecutable.
+- Implementado: el journal de ejecuciones reales y los reconocimientos en `%LOCALAPPDATA%\com.woden.cleaner\cleanup-journal` (`platform::windows::JournalStore`), resuelto con `SHGetKnownFolderPath` y abierto relativo a handles sin seguir reparse points; detalle en [CLEANUP-PRODUCTION-DESIGN.md](CLEANUP-PRODUCTION-DESIGN.md#5-journal-persistente-implementado-solo-lo-usan-ejecuciones-sobre-fixtures). Sin retención automática todavía.
+- Ubicación: directorio de datos de la aplicación del usuario, nunca junto al ejecutable.
 - Contenido: historial de ejecuciones (`ExecutionReport`), backups de registro previos a cualquier modificación, preferencias.
 - Formato: archivos JSON versionados al inicio; migrar a SQLite solo si el volumen del historial lo justifica.
 - Sin datos personales innecesarios: el historial guarda categorías, conteos, tamaños y rutas solo cuando el usuario puede necesitarlas para auditar, con política de retención configurable.
@@ -237,3 +240,10 @@ Nunca se ejecutan pruebas destructivas sobre rutas reales del usuario. Los tests
 - **Comandos IPC:** `create_cleanup_plan`, `get_cleanup_plan`, `invalidate_cleanup_plan`, `simulate_cleanup`, `get_cleanup_execution` y `cancel_cleanup`. Solo ids opacos y el código de confirmación; ningún comando elimina.
 - **Frontend:** selección por id que sobrevive a paginación, búsqueda y filtros, resumen de selección, vista previa del plan con excluidos y advertencia irreversible, estados vencido y desactualizado, y resultados de la simulación. Selección y flujo viven en `CleanupProvider`, sobre la vista de sección (como `ScanProvider`): navegar no oculta una simulación en curso. La eliminación real se muestra deshabilitada.
 - **Producción solo simula.** La eliminación real existe únicamente en tests, dentro de fixtures creados por los propios tests.
+
+`feat/cleanup-production` agrega la infraestructura productiva sin habilitar la eliminación real; diseño en [CLEANUP-PRODUCTION-DESIGN.md](CLEANUP-PRODUCTION-DESIGN.md):
+
+- **Backend:** `cleanup::production` (modo cerrado por categoría, `ProductionCategory` sin variantes, regla estricta de miniaturas y reconocimiento de cabecera, como veredicto informativo de la simulación), `cleanup::history` (recuperación de solo lectura y precedencia de estados) y `platform::windows::JournalStore` (journal en la carpeta de la app, bloqueo entre instancias, límites globales, reconocimientos aparte). El puerto suma `inspect_root`, `root_facts` y `read_header` (lectura de los primeros 24 bytes por el mismo handle).
+- **Comandos IPC:** `get_cleanup_history(page)` y `acknowledge_cleanup_run(planId)`. `execute_cleanup(planId, confirmation)` existe en `commands::cleanup` **sin** `#[tauri::command]` y fuera de `generate_handler!`: el frontend no puede invocarlo.
+- **Ejecutor productivo (inalcanzable):** `cleanup::permit` (permiso productivo ligado a plan, sesión, `Grant`, raíz e identidades, orden y pertenencia, plazo de inicio de 60 s y uso único; `Grant` solo tiene, fuera de los tests, la variante sobre `ProductionCategory`, que no tiene valores), `CleanupManager::execute` (pre-validación, capacidad del journal, `cleanup.lock`, `Gate`, validación decisiva y transición atómica, hilo) y el executor auditado con la compuerta productiva por archivo (cabecera por el mismo handle que elimina, raíz, `Grant`). El puerto `RunJournal` abstrae el `JournalStore` (`check_capacity`, `lock`, `create`). Orden de locks: `cleanup.lock` → `Gate` → registro → análisis.
+- **Frontend:** `features/history` (Historial con paginación, estados, tamaños estimados y registrados separados, operaciones inciertas y reconocimiento) y un aviso discreto en Inicio.

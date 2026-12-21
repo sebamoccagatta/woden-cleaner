@@ -1,6 +1,7 @@
 import { PageHeader, StatusIndicator, type Status } from "../../shared/components";
 import { messages } from "../../shared/i18n";
 import type { ScanState } from "../../shared/ipc/scan";
+import { HistoryNotice } from "../history/HistoryNotice";
 import { useScan } from "../scan";
 import { OverviewNotice, RefreshControl, useSystemOverview } from "../system-overview";
 import { ActivityPanel } from "./ActivityPanel";
@@ -20,9 +21,11 @@ function engineStatus(state: ScanState | undefined): { status: Status; text: str
 interface DashboardPageProps {
   /** Opens the Limpieza section. */
   onReview?: () => void;
+  /** Opens the Historial section. */
+  onOpenHistory?: () => void;
 }
 
-export function DashboardPage({ onReview }: DashboardPageProps) {
+export function DashboardPage({ onReview, onOpenHistory }: DashboardPageProps) {
   const home = messages.sections.home;
   const overview = useSystemOverview();
   const scan = useScan();
@@ -47,6 +50,7 @@ export function DashboardPage({ onReview }: DashboardPageProps) {
       <OverviewNotice state={overview} />
 
       <div className="flex flex-col gap-6">
+        <HistoryNotice onOpen={onOpenHistory} />
         <ScanPanel onReview={onReview} />
         <MetricsStrip summary={scan.isActive ? null : scan.summary} />
 
